@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone)]
 pub struct Source {
@@ -160,6 +161,59 @@ fn restrict_permissions(path: &Path, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+fn is_atomic_temp_name(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix('.')
+        .and_then(|name| name.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let mut parts = stem.rsplitn(4, '.');
+    (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    }) && parts.next().is_some_and(|file| !file.is_empty())
+}
+
+fn remove_stale_usage_temps(dir: &Path) -> io::Result<()> {
+    const SAFE_AGE: Duration = Duration::from_secs(15 * 60);
+    let now = SystemTime::now();
+    for directory in [dir.to_path_buf(), dir.join("requests")] {
+        match fs::symlink_metadata(&directory) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if !entry.file_name().to_str().is_some_and(is_atomic_temp_name) {
+                continue;
+            }
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if metadata.is_file()
+                && metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| now.duration_since(time).ok())
+                    .is_some_and(|age| age > SAFE_AGE)
+            {
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn transcript_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     if !root.exists() {
         return Ok(());
@@ -253,6 +307,8 @@ impl Store {
             "cursors.json",
             "rates.json",
             "labels.json",
+            "hourly.json",
+            "limits.jsonl",
         ] {
             restrict_permissions(&self.dir.join(name), 0o600)?;
         }
@@ -302,6 +358,7 @@ impl Store {
                 ..IngestReport::default()
             });
         };
+        remove_stale_usage_temps(&self.dir)?;
         let mut ledger = self.load()?;
         let config = load_config(&self.dir)?;
         let mut report = IngestReport::default();
@@ -536,20 +593,34 @@ impl Store {
             && ledger.cursors.files.is_empty()
             && !self.dir.join("summary.json").exists()
         {
+            // Limit snapshots don't depend on transcripts: record a new one even
+            // when there is no ledger to write.
+            super::metrics::append_history(&self.dir, &self.sources)?;
             return Ok(report);
         }
         self.save_data(&ledger, dirty_months)?;
         super::report::refresh_summary(self, &ledger)?;
+        super::metrics::append_history(&self.dir, &self.sources)?;
         // Cursor is last: a failed data or summary write leaves a harmless
         // replay for deduplication on the next ingest.
-        save_json(&self.dir.join("cursors.json"), &ledger.cursors)?;
+        let cursors_path = self.dir.join("cursors.json");
+        save_json(&cursors_path, &ledger.cursors)?;
+        File::options()
+            .write(true)
+            .open(cursors_path)?
+            .set_modified(SystemTime::now())?;
         Ok(report)
     }
 
+    #[cfg(test)]
     pub fn purge_profile(&self, profile: &str) -> Result<usize> {
         let Some(_lock) = self.try_lock()? else {
             anyhow::bail!("usage ledger is busy");
         };
+        self.purge_profile_locked(profile)
+    }
+
+    pub(crate) fn purge_profile_locked(&self, profile: &str) -> Result<usize> {
         let mut ledger = self.load()?;
         let removed_sessions = ledger
             .sessions
@@ -1267,6 +1338,46 @@ mod tests {
         );
         assert_eq!(store.purge_profile("sample").unwrap(), 1);
         assert!(store.load().unwrap().requests.is_empty());
+    }
+
+    #[test]
+    fn ingest_removes_only_stale_atomic_usage_temps() {
+        let (_tmp, store, _) = setup();
+        let requests = store.dir.join("requests");
+        fs::create_dir_all(&requests).unwrap();
+        let stale = [
+            store.dir.join(".summary.json.123.456.0.tmp"),
+            requests.join(".cswitch.123.456.1.tmp"),
+        ];
+        let nonmatching = [
+            store.dir.join(".summary.json.notes.456.0.tmp"),
+            requests.join(".2030-01.jsonl.123.456.tmp"),
+        ];
+        let fresh = [
+            store.dir.join(".cswitch.123.456.2.tmp"),
+            requests.join(".2030-01.jsonl.123.456.2.tmp"),
+        ];
+        let old = SystemTime::now() - Duration::from_secs(16 * 60);
+        for path in stale.iter().chain(&nonmatching) {
+            File::create(path).unwrap().set_modified(old).unwrap();
+        }
+        for path in &fresh {
+            fs::write(path, "another writer").unwrap();
+        }
+        #[cfg(unix)]
+        let matching_dir = {
+            let path = requests.join(".cswitch.123.456.3.tmp");
+            fs::create_dir(&path).unwrap();
+            File::open(&path).unwrap().set_modified(old).unwrap();
+            path
+        };
+
+        store.ingest().unwrap();
+
+        assert!(stale.iter().all(|path| !path.exists()));
+        assert!(nonmatching.iter().chain(&fresh).all(|path| path.is_file()));
+        #[cfg(unix)]
+        assert!(matching_dir.is_dir());
     }
 
     #[test]

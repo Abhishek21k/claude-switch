@@ -10,7 +10,7 @@ mod tui;
 mod usage;
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Local, Offset, Utc};
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use limits::{Limits, Window, format_info, parse_limits, read_claude_json};
 use profile::{LoginMethod, LoginOutcome, ProfileManager, Tool, detect_current_account};
@@ -122,7 +122,7 @@ enum Commands {
     Remove {
         /// Profile name to remove
         name: String,
-        /// Also delete this profile's token ledger rows
+        /// Also delete this profile's token ledger rows, billing settings and limit history
         #[arg(long)]
         purge_usage: bool,
     },
@@ -199,6 +199,53 @@ enum UsageAction {
     Label { session: String, project: String },
     /// Compare priced requests with matching cost-state snapshots
     Verify,
+    /// Map a transcript model to a list-price model
+    Alias {
+        model: String,
+        rates_model_id: Option<String>,
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Set a subscription plan fee
+    Plan {
+        profile: String,
+        fee_usd: Option<f64>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Set per-token prices in USD per million tokens
+    Rate {
+        profile: String,
+        #[arg(long, conflicts_with_all = ["input", "output", "cache_write_5m", "cache_write_1h", "cache_read", "clear"])]
+        flat: Option<f64>,
+        #[arg(long)]
+        input: Option<f64>,
+        #[arg(long)]
+        output: Option<f64>,
+        #[arg(long)]
+        cache_write_5m: Option<f64>,
+        #[arg(long)]
+        cache_write_1h: Option<f64>,
+        #[arg(long)]
+        cache_read: Option<f64>,
+        #[arg(long = "model-prefix")]
+        model_prefix: Vec<String>,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Record, list or undo a free weekly plan-limit reset
+    Reset {
+        profile: String,
+        /// Local day (YYYY-MM-DD) or minute (YYYY-MM-DD HH:MM)
+        #[arg(long, conflicts_with_all = ["list", "undo"])]
+        at: Option<String>,
+        #[arg(long, conflicts_with = "undo")]
+        list: bool,
+        #[arg(long)]
+        undo: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -412,12 +459,8 @@ fn main() -> Result<()> {
 
         Some(Commands::Remove { name, purge_usage }) => {
             profile::validate_profile_component(&name)?;
-            if purge_usage {
-                manager.get_profile(&name)?;
-                let directory = std::env::var_os("CSWITCH_USAGE_DIR").map(std::path::PathBuf::from);
-                usage::report::purge_profile(&usage::store(&manager, directory)?, &name)?;
-            }
-            match manager.remove_profile(&name) {
+            let directory = std::env::var_os("CSWITCH_USAGE_DIR").map(std::path::PathBuf::from);
+            match remove_profile_with_usage(&manager, &name, purge_usage, directory) {
                 Ok(_) => println!("Profile '{}' removed.", name),
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -468,6 +511,123 @@ fn main() -> Result<()> {
                 Some(UsageAction::Label { session, project }) => {
                     usage::report::label(&store, &session, &project)?
                 }
+                Some(UsageAction::Alias {
+                    model,
+                    rates_model_id,
+                    remove,
+                }) => {
+                    let Some(_lock) = store.try_lock()? else {
+                        anyhow::bail!("usage store busy; try again")
+                    };
+                    if remove {
+                        if rates_model_id.is_some() {
+                            anyhow::bail!("--remove takes no rates model id")
+                        }
+                    } else if rates_model_id.is_none() {
+                        anyhow::bail!("provide a rates model id or --remove")
+                    }
+                    let changed =
+                        usage::rates::edit_alias(&store.dir, &model, rates_model_id.as_deref())?;
+                    if changed {
+                        format!("Alias updated for {model}.\n")
+                    } else {
+                        format!("No alias for {model}; nothing changed.\n")
+                    }
+                }
+                Some(UsageAction::Plan {
+                    profile,
+                    fee_usd,
+                    label,
+                    clear,
+                }) => {
+                    require_billing_class(&manager, &profile, false, "plans")?;
+                    if clear {
+                        if fee_usd.is_some() || label.is_some() {
+                            anyhow::bail!("--clear takes no fee or label")
+                        }
+                    } else if fee_usd.is_none() {
+                        anyhow::bail!("provide a fee or --clear")
+                    }
+                    usage::billing::edit(&store, Utc::now(), |billing| {
+                        let entry = billing.profiles.entry(profile.clone()).or_default();
+                        if clear {
+                            entry.plan = None;
+                        } else {
+                            usage::billing::set_plan(entry, fee_usd.unwrap(), label);
+                        }
+                        Ok(())
+                    })?;
+                    format!("Plan updated for {profile}.\n")
+                }
+                Some(UsageAction::Rate {
+                    profile,
+                    flat,
+                    input,
+                    output,
+                    cache_write_5m,
+                    cache_write_1h,
+                    cache_read,
+                    model_prefix,
+                    clear,
+                }) => {
+                    require_billing_class(&manager, &profile, true, "rates")?;
+                    let typed = [input, output, cache_write_5m, cache_write_1h, cache_read];
+                    if clear {
+                        if flat.is_some()
+                            || typed.iter().any(Option::is_some)
+                            || !model_prefix.is_empty()
+                        {
+                            anyhow::bail!("--clear takes no rates or prefixes")
+                        }
+                    } else if flat.is_none() && !typed.iter().all(Option::is_some) {
+                        anyhow::bail!("provide --flat or all five per-type rates")
+                    }
+                    usage::billing::edit(&store, Utc::now(), |billing| {
+                        let entry = billing.profiles.entry(profile.clone()).or_default();
+                        entry.rate = if clear {
+                            None
+                        } else {
+                            Some(usage::billing::Rate {
+                                model_prefixes: model_prefix,
+                                price: if let Some(flat) = flat {
+                                    usage::billing::RatePrice::Flat { flat }
+                                } else {
+                                    usage::billing::RatePrice::PerType(usage::rates::Price {
+                                        input: input.unwrap(),
+                                        output: output.unwrap(),
+                                        cache_write_5m: cache_write_5m.unwrap(),
+                                        cache_write_1h: cache_write_1h.unwrap(),
+                                        cache_read: cache_read.unwrap(),
+                                    })
+                                },
+                            })
+                        };
+                        Ok(())
+                    })?;
+                    format!("Rate updated for {profile}.\n")
+                }
+                Some(UsageAction::Reset {
+                    profile,
+                    at,
+                    list,
+                    undo,
+                }) => {
+                    let local_now = Local::now();
+                    reset_action(
+                        &manager,
+                        &store,
+                        &profile,
+                        if list {
+                            ResetCommand::List
+                        } else if undo {
+                            ResetCommand::Undo
+                        } else {
+                            ResetCommand::Record(at.as_deref())
+                        },
+                        local_now.with_timezone(&Utc),
+                        local_now.offset().fix(),
+                    )?
+                }
                 Some(UsageAction::Verify) => {
                     let (output, exit_code) = usage::report::verify(&store)?;
                     verify_exit_code = exit_code;
@@ -496,6 +656,102 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn remove_profile_with_usage(
+    manager: &ProfileManager,
+    name: &str,
+    purge_usage: bool,
+    directory: Option<std::path::PathBuf>,
+) -> Result<()> {
+    if purge_usage {
+        manager.get_profile(name)?;
+        let store = usage::store(manager, directory)?;
+        usage::billing::purge(&store, name)?;
+    }
+    manager.remove_profile(name)
+}
+
+fn require_billing_class(
+    manager: &ProfileManager,
+    name: &str,
+    per_token: bool,
+    subject: &str,
+) -> Result<()> {
+    let profile = manager.get_profile(name)?;
+    if profile.tool != Tool::Claude {
+        anyhow::bail!("{name} is not a Claude profile")
+    }
+    let mode = key::read_auth_mode(manager, name, read_claude_json(&manager.profile_dir(name)));
+    if per_token && !mode.api_billed() {
+        anyhow::bail!("{name} is not a per-token profile; rates apply to per-token profiles")
+    }
+    if !per_token && mode != key::AuthMode::Subscription {
+        anyhow::bail!(
+            "{name} is not a subscription profile; {subject} apply to subscription profiles"
+        )
+    }
+    Ok(())
+}
+
+enum ResetCommand<'a> {
+    Record(Option<&'a str>),
+    List,
+    Undo,
+}
+
+fn reset_action(
+    manager: &ProfileManager,
+    store: &usage::ledger::Store,
+    profile: &str,
+    command: ResetCommand<'_>,
+    now: DateTime<Utc>,
+    offset: FixedOffset,
+) -> Result<String> {
+    require_billing_class(manager, profile, false, "limit resets")?;
+    if matches!(command, ResetCommand::List) {
+        let settings = usage::billing::read(&store.dir, now)?;
+        let Some(entry) = settings.profiles.get(profile) else {
+            return Ok(format!("No resets recorded for {profile}.\n"));
+        };
+        if entry.limit_resets.is_empty() {
+            return Ok(format!("No resets recorded for {profile}.\n"));
+        }
+        return Ok(entry
+            .limit_resets
+            .iter()
+            .enumerate()
+            .map(|(index, reset)| {
+                let from = reset.from.with_timezone(&offset).format("%Y-%m-%d %H:%M");
+                let to = reset.to.with_timezone(&offset).format("%Y-%m-%d %H:%M");
+                format!("{}. {from} to {to}\n", index + 1)
+            })
+            .collect());
+    }
+    if matches!(command, ResetCommand::Undo) {
+        let mut removed = false;
+        usage::billing::edit(store, now, |billing| {
+            let entry = billing.profiles.entry(profile.into()).or_default();
+            removed = entry.limit_resets.pop().is_some();
+            Ok(())
+        })?;
+        return Ok(if removed {
+            format!("Newest reset removed for {profile}.\n")
+        } else {
+            format!("No resets recorded for {profile}.\n")
+        });
+    }
+    let ResetCommand::Record(at) = command else {
+        unreachable!()
+    };
+    let bracket = usage::billing::parse_reset_bracket(at, now, offset)?;
+    usage::billing::edit(store, now, |billing| {
+        let entry = billing.profiles.entry(profile.into()).or_default();
+        entry.limit_resets.push(bracket);
+        entry.limit_resets.sort_by_key(|reset| reset.from);
+        Ok(())
+    })?;
+    Ok(format!("Reset recorded for {profile}.\n"))
+}
+
 fn info_output(manager: &ProfileManager, name: &str, now: DateTime<Utc>) -> Result<String> {
     let profile = manager.get_profile(name)?;
     let dir = manager.profile_dir(&profile.name);
@@ -517,6 +773,15 @@ fn info_output(manager: &ProfileManager, name: &str, now: DateTime<Utc>) -> Resu
             .map(|json| json.map_or(Limits::Unreadable, |value| parse_limits(&value)))
             .unwrap_or(Limits::Unreadable);
         output.push_str(&format_info(&limits, now));
+        let usage_dir = usage_directory(manager);
+        output.push_str(&usage_info(
+            &usage_dir,
+            &profile.name,
+            &auth,
+            now,
+            Local::now().offset().fix(),
+            &limits,
+        ));
     } else {
         output.push_str("Auth:      —\nGateway:   —\n");
         if profile.tool == Tool::Codex {
@@ -541,95 +806,354 @@ fn info_output(manager: &ProfileManager, name: &str, now: DateTime<Utc>) -> Resu
     Ok(output)
 }
 
+fn usage_directory(manager: &ProfileManager) -> std::path::PathBuf {
+    std::env::var_os("CSWITCH_USAGE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| manager.base_dir.join("usage"))
+}
+
+fn usage_info(
+    dir: &Path,
+    name: &str,
+    auth: &key::AuthMode,
+    now: DateTime<Utc>,
+    offset: FixedOffset,
+    limits: &Limits,
+) -> String {
+    use usage::metrics as m;
+    let hourly = m::read(dir);
+    if hourly.is_none() {
+        return "Usage:     no ledger yet — run `cswitch usage`\n".into();
+    }
+    let settings = m::load_settings(dir, now);
+    let history = m::history(dir);
+    usage_info_cached(
+        UsageInfoData {
+            hourly: hourly.as_ref(),
+            settings: &settings,
+            history: &history,
+        },
+        name,
+        auth,
+        now,
+        offset,
+        limits,
+    )
+}
+
+type UsageSettings =
+    std::result::Result<(usage::rates::Rates, usage::billing::Billing), (&'static str, String)>;
+
+struct UsageInfoData<'a> {
+    hourly: Option<&'a usage::metrics::Hourly>,
+    settings: &'a UsageSettings,
+    history: &'a [usage::metrics::LimitRow],
+}
+
+fn usage_info_cached(
+    data: UsageInfoData<'_>,
+    name: &str,
+    auth: &key::AuthMode,
+    now: DateTime<Utc>,
+    offset: FixedOffset,
+    limits: &Limits,
+) -> String {
+    use usage::metrics as m;
+    let Some(hourly) = data.hourly else {
+        return "Usage:     no ledger yet — run `cswitch usage`\n".into();
+    };
+    let (rates, billing) = match data.settings {
+        Ok(settings) => settings,
+        Err((file, reason)) => {
+            return format!("Usage:     usage settings unreadable: {file} — {reason}\n");
+        }
+    };
+    let per_token = auth.api_billed();
+    let entry = billing.profiles.get(name);
+    let sums = m::windows(&hourly.rows, name, now, offset, rates, entry, per_token);
+    let age = profile::describe_age((now - hourly.generated_at).num_seconds().max(0) as u64);
+    let mut out = format!("Usage (ledger as of {age}):\n");
+    for (label, value) in ["Today", "7 days", "30 days"].iter().zip(sums.iter()) {
+        let money = if per_token {
+            format!(
+                "{} spent · {} list price",
+                value.spend_cell(),
+                value.list_info_cell()
+            )
+        } else {
+            format!("{} list price", value.list_info_cell())
+        };
+        out.push_str(&format!(
+            "  {label:<9} {:>8} tok   {money}\n",
+            m::tokens(value.tokens)
+        ));
+    }
+    if now - hourly.generated_at > chrono::Duration::hours(24) {
+        out.push_str("  usage figures are over 24 h old — run cswitch usage to refresh\n");
+    }
+    if per_token {
+        if let Some(rate) = entry.and_then(|e| e.rate.as_ref()) {
+            let prices = match &rate.price {
+                usage::billing::RatePrice::Flat { flat } => {
+                    format!("{} per 1M tokens, flat", m::rate_money(*flat))
+                }
+                usage::billing::RatePrice::PerType(p) => format!(
+                    "per 1M tokens: input {}, output {}, 5m write {}, 1h write {}, read {}",
+                    m::rate_money(p.input),
+                    m::rate_money(p.output),
+                    m::rate_money(p.cache_write_5m),
+                    m::rate_money(p.cache_write_1h),
+                    m::rate_money(p.cache_read)
+                ),
+            };
+            let scope = if rate.model_prefixes.is_empty() {
+                "all models".into()
+            } else {
+                format!(
+                    "models {}*; other models at list price",
+                    rate.model_prefixes.join("*, ")
+                )
+            };
+            out.push_str(&format!("Rate:      {prices} ({scope})\n"));
+        } else {
+            out.push_str(&format!(
+                "Rate:      not set — cswitch usage rate {name} --flat <usd>\n"
+            ));
+        }
+        if sums[2].tokens > 0 && sums[2].spend_priced > 0 {
+            let rate = sums[2].spend * 1_000_000.0 / sums[2].tokens as f64;
+            let star = if sums[2].spend_unpriced > 0 { "*" } else { "" };
+            out.push_str(&format!(
+                "Effective: {}{star} per 1M tokens over 30 days (spend ÷ tokens)\n",
+                m::rate_money(rate)
+            ));
+        }
+    } else if *auth == key::AuthMode::Subscription {
+        if let Some(plan) = entry.and_then(|e| e.plan.as_ref()) {
+            let value = sums[2].value;
+            let ratio = if plan.fee_usd > 0.0 {
+                format!(" ({:.0}× the fee)", value / plan.fee_usd)
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "Plan:      {} · {}/mo · last 30 days {} of list-price usage{ratio}\n",
+                plan.label,
+                m::money(plan.fee_usd),
+                m::money(value)
+            ));
+            if sums[2].tokens > 0 {
+                out.push_str(&format!(
+                    "Effective: {} per 1M tokens over 30 days (fee ÷ tokens)\n",
+                    m::rate_money(plan.fee_usd * 1_000_000.0 / sums[2].tokens as f64)
+                ));
+            }
+        } else {
+            out.push_str(&format!(
+                "Plan:      not set — cswitch usage plan {name} <fee> --label <text>\n"
+            ));
+        }
+        let mut history = data.history.to_vec();
+        if let Limits::Snapshot(snapshot) = limits
+            && let Some(weekly) = snapshot
+                .weekly()
+                .filter(|w| w.kind == "weekly_all")
+                .and_then(|w| {
+                    w.resets_at.map(|r| m::Weekly {
+                        percent: w.percent,
+                        resets_at: r,
+                        window_started_at: snapshot.window_started_at,
+                    })
+                })
+        {
+            history.push(m::LimitRow {
+                profile: name.into(),
+                fetched_at: snapshot.fetched_at,
+                weekly,
+            });
+        }
+        let report = m::capacity(
+            name,
+            &history,
+            hourly,
+            rates,
+            entry.map_or(&[][..], |entry| entry.limit_resets.as_slice()),
+        );
+        if let Some(c) = report.estimate {
+            let star = if c.partial { "*" } else { "" };
+            let lower = m::capacity_money(c.lower);
+            let upper = m::capacity_money(c.upper);
+            let amount = if c.after_reset.is_some() && lower != upper {
+                format!("{lower}–{upper}")
+            } else {
+                lower
+            };
+            let reset = c
+                .after_reset
+                .map(|at| {
+                    format!(
+                        ", after the reset on {}",
+                        at.with_timezone(&offset).format("%m-%d")
+                    )
+                })
+                .unwrap_or_default();
+            out.push_str(&format!("Capacity:  weekly limit ≈ {amount}{star} of list-price usage (est. from {:.0}% at {}{reset}; last 4 estimates {}–{})\n",
+                c.snapshot.weekly.percent,c.snapshot.fetched_at.with_timezone(&offset).format("%m-%d %H:%M"),
+                m::capacity_money(c.min),m::capacity_money(c.max)));
+        } else {
+            out.push_str(&format!(
+                "Capacity:  not enough data yet ({})\n",
+                report.reason
+            ));
+        }
+        if let Some((from, to)) = report.hint {
+            out.push_str(&format!("Reset:     detected between {} and {} — record it with cswitch usage reset {name} --at <YYYY-MM-DD>\n",
+                from.with_timezone(&offset).format("%m-%d %H:%M"),
+                to.with_timezone(&offset).format("%m-%d %H:%M")));
+        }
+    }
+    out
+}
+
+fn usage_30d_cell(
+    name: &str,
+    auth: &key::AuthMode,
+    hourly: Option<&usage::metrics::Hourly>,
+    settings: &UsageSettings,
+    now: DateTime<Utc>,
+    offset: FixedOffset,
+) -> String {
+    let (Some(hourly), Ok((rates, billing))) = (hourly, settings) else {
+        return "—".into();
+    };
+    let values = usage::metrics::windows(
+        &hourly.rows,
+        name,
+        now,
+        offset,
+        rates,
+        billing.profiles.get(name),
+        auth.api_billed(),
+    );
+    if auth.api_billed() {
+        values[2].spend_cell()
+    } else {
+        values[2].list_cell()
+    }
+}
+
 fn list_output(manager: &ProfileManager, now: DateTime<Utc>) -> Result<String> {
+    use usage::metrics as m;
     let profiles = manager.list_profiles()?;
     if profiles.is_empty() {
-        return Ok("No profiles found. Add one with:\n  cswitch add <name>\n".to_string());
+        return Ok("No profiles found. Add one with:\n  cswitch add <name>\n".into());
     }
     let header = format!(
-        "{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}",
-        "NAME", "TOOL", "EMAIL", "5H", "7D", "AS OF", "LAST USED"
+        "{:<20} {:<11} {:<26} {:<7} {:<18} {:<11} {:<9} {:<11}",
+        "NAME", "TOOL", "EMAIL", "5H", "7D", "AS OF", "30D $", "LAST USED"
     );
-    let mut output = format!("{}\n{}\n", header, "─".repeat(header.chars().count()));
+    let mut out = format!("{header}\n{}\n", "─".repeat(header.chars().count()));
+    let dir = usage_directory(manager);
+    let hourly = m::read(&dir);
+    let settings = m::load_settings(&dir, now);
     let mut saw_reset = false;
     let mut saw_flag = false;
     let mut saw_api = false;
-
-    for profile in profiles {
-        let name: String = profile.name.chars().take(20).collect();
-        let email: String = profile
-            .email
-            .as_deref()
-            .unwrap_or("—")
-            .chars()
-            .take(30)
-            .collect();
-        let tool = profile.tool.label();
-        let last_used = profile
-            .last_used
-            .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
-            .unwrap_or_else(|| "never".to_string());
-        if profile.tool != Tool::Claude {
-            output.push_str(&format!(
-                "{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}\n",
-                name, tool, email, "—", "—", "—", last_used
-            ));
-            continue;
-        }
-        let dir = manager.profile_dir(&profile.name);
-        let claude = read_claude_json(&dir);
-        let auth = key::read_auth_mode(manager, &profile.name, claude.clone());
-        let limits = claude
-            .map(|json| json.map_or(Limits::Unreadable, |value| parse_limits(&value)))
-            .unwrap_or(Limits::Unreadable);
-        if auth.api_billed() {
-            saw_api = true;
-            output.push_str(&format!(
-                "{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}\n",
-                name,
-                tool,
-                email,
-                "—",
-                "—",
-                "api",
-                profile
-                    .last_used
-                    .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
-                    .unwrap_or_else(|| "never".to_string())
-            ));
-            continue;
-        }
-        let (session, weekly, age) = match &limits {
-            Limits::Snapshot(snapshot) => {
-                let session = list_window(snapshot.session(), now, false);
-                let weekly = list_window(snapshot.weekly(), now, true);
-                saw_reset |= session.1 || weekly.1;
-                saw_flag |= session.2 || weekly.2;
-                (session.0, weekly.0, snapshot.age(now))
-            }
-            Limits::NoSnapshot => ("—".to_string(), "—".to_string(), "no data".to_string()),
-            Limits::AccountMismatch => ("—".to_string(), "—".to_string(), "mismatch".to_string()),
-            Limits::Unreadable => ("—".to_string(), "—".to_string(), "unreadable".to_string()),
+    let mut saw_usage = false;
+    let mut saw_claude = false;
+    for p in profiles {
+        let name: String = p.name.chars().take(20).collect();
+        let email: String = p.email.as_deref().unwrap_or("—").chars().take(26).collect();
+        let tool: String = if matches!(p.tool, Tool::Unknown(_)) {
+            "unknown".into()
+        } else {
+            p.tool.label().chars().take(11).collect()
         };
-        output.push_str(&format!(
-            "{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}\n",
-            name, tool, email, session, weekly, age, last_used
+        let last = p
+            .last_used
+            .map(|t| t.format("%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| "never".into());
+        let (session, weekly, age, cell) = if p.tool != Tool::Claude {
+            ("—".into(), "—".into(), "—".into(), "—".into())
+        } else {
+            saw_claude = true;
+            let dir = manager.profile_dir(&p.name);
+            let claude = read_claude_json(&dir);
+            let auth = key::read_auth_mode(manager, &p.name, claude.clone());
+            let limits = claude
+                .map(|j| j.map_or(Limits::Unreadable, |v| parse_limits(&v)))
+                .unwrap_or(Limits::Unreadable);
+            let (session, weekly, age) = if auth.api_billed() {
+                saw_api = true;
+                ("—".into(), "—".into(), "api".into())
+            } else {
+                match limits {
+                    Limits::Snapshot(snapshot) => {
+                        let a = list_window(snapshot.session(), now, false);
+                        let b = list_window(snapshot.weekly(), now, true);
+                        saw_reset |= a.1 || b.1;
+                        saw_flag |= a.2 || b.2;
+                        (a.0, b.0, snapshot.age(now))
+                    }
+                    Limits::NoSnapshot => ("—".into(), "—".into(), "no data".into()),
+                    Limits::AccountMismatch => ("—".into(), "—".into(), "mismatch".into()),
+                    Limits::Unreadable => ("—".into(), "—".into(), "unreadable".into()),
+                }
+            };
+            let cell = usage_30d_cell(
+                &p.name,
+                &auth,
+                hourly.as_ref(),
+                &settings,
+                now,
+                Local::now().offset().fix(),
+            );
+            saw_usage |= cell != "—";
+            (session, weekly, age, cell)
+        };
+        out.push_str(&format!(
+            "{:<20} {:<11} {:<26} {:<7} {:<18} {:<11} {:<9} {:<11}\n",
+            name,
+            tool,
+            email,
+            session,
+            weekly,
+            age,
+            cell.chars().take(9).collect::<String>(),
+            last
         ));
     }
     if saw_api {
-        output.push_str("\napi = billed per token, no plan limits\n");
+        out.push_str("\napi = billed per token, no plan limits\n")
     }
     if saw_reset || saw_flag {
         let mut parts = Vec::new();
         if saw_reset {
-            parts.push("reset = that window restarted after the snapshot was taken");
+            parts.push("reset = that window restarted after the snapshot was taken")
         }
         if saw_flag {
-            parts.push("! = Claude Code flags this limit");
+            parts.push("! = Claude Code flags this limit")
         }
-        output.push_str(&format!("\n{}\n", parts.join(" · ")));
+        out.push_str(&format!("\n{}\n", parts.join(" · ")));
     }
-    Ok(output)
+    if saw_usage {
+        out.push_str("\n30D $ = last 30 days: spend for per-token profiles · ~ = list-price value of a plan's usage\n")
+    }
+    if let Err((file, reason)) = &settings {
+        out.push_str(&format!("\nusage settings unreadable: {file} — {reason}\n"));
+    }
+    if saw_claude && hourly.is_none() {
+        out.push_str("\nno ledger yet — run `cswitch usage`\n");
+    }
+    if let Some(hourly) = hourly
+        && now - hourly.generated_at > chrono::Duration::hours(24)
+    {
+        out.push_str(&format!(
+            "usage figures as of {} — run cswitch usage to refresh\n",
+            profile::describe_age((now - hourly.generated_at).num_seconds().max(0) as u64)
+        ));
+    }
+    Ok(out)
 }
 
 fn list_window(
@@ -1262,29 +1786,40 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
 
         let header = format!(
-            "{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}",
-            "NAME", "TOOL", "EMAIL", "5H", "7D", "AS OF", "LAST USED"
+            "{:<20} {:<11} {:<26} {:<7} {:<18} {:<11} {:<9} {:<11}",
+            "NAME", "TOOL", "EMAIL", "5H", "7D", "AS OF", "30D $", "LAST USED"
         );
+        let row = |name: &str, email: &str, five: &str, seven: &str, age: &str, last: &str| {
+            format!(
+                "{:<20} {:<11} {:<26} {:<7} {:<18} {:<11} {:<9} {:<11}\n",
+                name,
+                "claude",
+                email.chars().take(26).collect::<String>(),
+                five,
+                seven,
+                age,
+                "—",
+                last
+            )
+        };
         let expected = format!(
-            "{header}\n{}\n{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}\n{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}\n",
-            "─".repeat(header.chars().count()),
-            "active",
-            "claude",
-            "thirtyx.characters@example.com",
-            "12%",
-            "88% █████████░",
-            "1 h ago",
-            "2030-01-07 06:31",
-            "fresh",
-            "claude",
-            "b@example.com",
-            "—",
-            "—",
-            "no data",
-            "never"
+            "{header}\n{}\n{}{}",
+            "─".repeat(120),
+            row(
+                "active",
+                "thirtyx.characters@example.com",
+                "12%",
+                "88% █████████░",
+                "1 h ago",
+                "01-07 06:31"
+            ),
+            row("fresh", "b@example.com", "—", "—", "no data", "never")
         );
         let output = list_output(&manager, now).unwrap();
-        assert_eq!(output, expected);
+        assert_eq!(
+            output,
+            format!("{expected}\nno ledger yet — run `cswitch usage`\n")
+        );
         assert!(output.lines().all(|line| line.chars().count() <= 120));
 
         cache["cachedUsageUtilization"]["utilization"]["limits"][0]["resets_at"] =
@@ -1294,24 +1829,22 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
         let changed = list_output(&manager, now).unwrap();
         let expected_changed = format!(
-            "{header}\n{}\n{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}\n{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}\n\nreset = that window restarted after the snapshot was taken · ! = Claude Code flags this limit\n",
-            "─".repeat(header.chars().count()),
-            "active",
-            "claude",
-            "thirtyx.characters@example.com",
-            "reset",
-            "88% █████████░ !",
-            "1 h ago",
-            "2030-01-07 06:31",
-            "fresh",
-            "claude",
-            "b@example.com",
-            "—",
-            "—",
-            "no data",
-            "never"
+            "{header}\n{}\n{}{}\nreset = that window restarted after the snapshot was taken · ! = Claude Code flags this limit\n",
+            "─".repeat(120),
+            row(
+                "active",
+                "thirtyx.characters@example.com",
+                "reset",
+                "88% █████████░ !",
+                "1 h ago",
+                "01-07 06:31"
+            ),
+            row("fresh", "b@example.com", "—", "—", "no data", "never")
         );
-        assert_eq!(changed, expected_changed);
+        assert_eq!(
+            changed,
+            format!("{expected_changed}\nno ledger yet — run `cswitch usage`\n")
+        );
         assert!(changed.lines().all(|line| line.chars().count() <= 120));
 
         cache["cachedUsageUtilization"]["accountUuid"] =
@@ -1637,10 +2170,11 @@ mod tests {
         let manager = mixed_tool_manager(&tmp);
         let output = list_output(&manager, Utc::now()).unwrap();
         assert!(output.contains("o                    codex"), "{output}");
+        assert!(output.contains("u                    unknown"), "{output}");
         assert!(
-            output.contains("u                    unknown tool"),
+            !output.lines().any(|line| line.contains("unknown too")),
             "{output}"
-        );
+        ); // Known-bad: truncated unknown tool label.
         assert!(output.lines().all(|line| line.chars().count() <= 120));
         let codex_row = output.lines().find(|line| line.starts_with("o ")).unwrap();
         assert!(codex_row.contains("—       —"), "{codex_row}");
@@ -1672,7 +2206,7 @@ mod tests {
         let profile = manager.get_profile("c").unwrap();
         let claude = info_output(&manager, "c", now).unwrap();
         let expected = format!(
-            "Name:      c\nTool:      claude\nEmail:     {}\nAuth:      not logged in\nGateway:   the Anthropic API\nPlan limits: the file couldn't be read.\nAdded:     {}\nLast used: never\nDirectory: {}\n\nLaunch:\n  cswitch use c\n",
+            "Name:      c\nTool:      claude\nEmail:     {}\nAuth:      not logged in\nGateway:   the Anthropic API\nPlan limits: the file couldn't be read.\nUsage:     no ledger yet — run `cswitch usage`\nAdded:     {}\nLast used: never\nDirectory: {}\n\nLaunch:\n  cswitch use c\n",
             profile.email.unwrap(),
             profile.added.format("%Y-%m-%d %H:%M UTC"),
             manager.profile_dir("c").display()
@@ -1686,5 +2220,1298 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let manager = mixed_tool_manager(&tmp);
         assert_eq!(sync_target_names(&manager, true, None).unwrap(), ["c"]);
+    }
+}
+
+#[cfg(test)]
+mod billing_view_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use std::fs;
+    use tempfile::TempDir;
+    fn usage_tree(
+        root: &Path,
+    ) -> std::collections::BTreeMap<std::path::PathBuf, (Option<Vec<u8>>, std::time::SystemTime)>
+    {
+        fn walk(
+            root: &Path,
+            dir: &Path,
+            out: &mut std::collections::BTreeMap<
+                std::path::PathBuf,
+                (Option<Vec<u8>>, std::time::SystemTime),
+            >,
+        ) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = fs::metadata(&path).unwrap();
+                let bytes = if meta.is_file() {
+                    Some(fs::read(&path).unwrap())
+                } else {
+                    None
+                };
+                out.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    (bytes, meta.modified().unwrap()),
+                );
+                if meta.is_dir() {
+                    walk(root, &path, out);
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+    #[test]
+    fn plan_views_union_live_snapshot_without_writing_any_usage_file() {
+        // Known-bads: omitting the live snapshot or its window_started_at, or writing limits.jsonl on a read path.
+        let tmp = TempDir::new().unwrap();
+        let manager =
+            ProfileManager::with_paths(tmp.path().join("switch"), tmp.path().join(".claude"))
+                .unwrap();
+        let now = Utc.with_ymd_and_hms(2030, 1, 7, 12, 0, 0).unwrap();
+        let mut registry = profile::Registry::default();
+        registry.profiles.insert(
+            "p".into(),
+            profile::Profile {
+                name: "p".into(),
+                tool: Tool::Claude,
+                email: Some("p@example.com".into()),
+                added: now,
+                last_used: None,
+            },
+        );
+        fs::write(
+            manager.base_dir.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(manager.profile_dir("p")).unwrap();
+        let live = serde_json::json!({"oauthAccount":{},"cachedUsageUtilization":{
+            "fetchedAtMs":Utc.with_ymd_and_hms(2030,1,5,0,0,0).unwrap().timestamp_millis(),
+            "utilization":{"limits":[{"kind":"weekly_all","group":"weekly","percent":50,
+                "resets_at":"2030-01-08T00:00:00Z"}],
+                "seven_day_breakdown":{"window_started_at":"2030-01-02T00:00:00Z"}}}});
+        fs::write(
+            manager.profile_dir("p").join(".claude.json"),
+            live.to_string(),
+        )
+        .unwrap();
+        let usage = manager.base_dir.join("usage");
+        fs::create_dir_all(&usage).unwrap();
+        let hourly = usage::metrics::Hourly {
+            version: 1,
+            generated_at: Utc.with_ymd_and_hms(2030, 1, 6, 0, 0, 0).unwrap(),
+            rows: vec![
+                usage::metrics::Bucket {
+                    profile: "p".into(),
+                    hour: Utc.with_ymd_and_hms(2030, 1, 1, 23, 0, 0).unwrap(),
+                    model: "claude-opus-5".into(),
+                    speed: None,
+                    requests: 1,
+                    input: 1_000_000,
+                    output: 0,
+                    cache_write_5m: 0,
+                    cache_write_1h: 0,
+                    cache_read: 0,
+                },
+                usage::metrics::Bucket {
+                    profile: "p".into(),
+                    hour: Utc.with_ymd_and_hms(2030, 1, 2, 0, 0, 0).unwrap(),
+                    model: "claude-opus-5".into(),
+                    speed: None,
+                    requests: 1,
+                    input: 1_000_000,
+                    output: 0,
+                    cache_write_5m: 0,
+                    cache_write_1h: 0,
+                    cache_read: 0,
+                },
+            ],
+        };
+        fs::write(
+            usage.join("hourly.json"),
+            serde_json::to_vec(&hourly).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            usage.join("billing.json"),
+            r#"{"version":1,"profiles":{"p":{"plan":{"label":"Pro","fee_usd":20.0}}}}"#,
+        )
+        .unwrap();
+        let without_history = info_output(&manager, "p", now).unwrap();
+        assert!(
+            without_history.contains("Capacity:  weekly limit ≈ $10 of list-price usage"),
+            "{without_history}"
+        );
+        assert!(!usage.join("limits.jsonl").exists());
+        fs::write(
+            usage.join("limits.jsonl"),
+            serde_json::json!({"profile":"p",
+            "fetched_at":"2030-01-03T00:00:00Z","weekly":{"percent":40,
+                "resets_at":"2030-01-08T00:00:00Z"}})
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+        let before = usage_tree(&usage);
+        let list = list_output(&manager, now).unwrap();
+        let info = info_output(&manager, "p", now).unwrap();
+        assert!(list.contains("30D $"));
+        assert!(
+            info.contains("Capacity:  weekly limit ≈ $10 of list-price usage"),
+            "{info}"
+        );
+        assert_eq!(usage_tree(&usage), before);
+    }
+    #[test]
+    fn read_only_views_preserve_usage_files_and_show_age() {
+        // Known-bad: a list/info read seeds rates, takes the lock, or rewrites the rollup.
+        let tmp = TempDir::new().unwrap();
+        let manager =
+            ProfileManager::with_paths(tmp.path().join("switch"), tmp.path().join(".claude"))
+                .unwrap();
+        let now = Utc.with_ymd_and_hms(2030, 1, 8, 12, 0, 0).unwrap();
+        let mut registry = profile::Registry::default();
+        registry.profiles.insert(
+            "p".into(),
+            profile::Profile {
+                name: "p".into(),
+                tool: Tool::Claude,
+                email: Some("p@example.com".into()),
+                added: now,
+                last_used: None,
+            },
+        );
+        fs::write(
+            manager.base_dir.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(manager.profile_dir("p")).unwrap();
+        fs::write(
+            manager.profile_dir("p").join(".claude.json"),
+            r#"{"primaryApiKey":"synthetic"}"#,
+        )
+        .unwrap();
+        let usage = manager.base_dir.join("usage");
+        fs::create_dir_all(&usage).unwrap();
+        let hourly = usage::metrics::Hourly {
+            version: 1,
+            generated_at: now - chrono::Duration::hours(25),
+            rows: vec![usage::metrics::Bucket {
+                profile: "p".into(),
+                hour: now - chrono::Duration::hours(1),
+                model: "claude-opus-5".into(),
+                speed: None,
+                requests: 1,
+                input: 1_000_000,
+                output: 0,
+                cache_write_5m: 0,
+                cache_write_1h: 0,
+                cache_read: 0,
+            }],
+        };
+        let path = usage.join("hourly.json");
+        let bytes = serde_json::to_vec(&hourly).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let list = list_output(&manager, now).unwrap();
+        assert!(list.contains("$5.00"), "{list}");
+        assert!(list.contains("usage figures as of"));
+        assert!(list.lines().all(|line| line.chars().count() <= 120));
+        let info = info_output(&manager, "p", now).unwrap();
+        assert!(info.contains("Usage (ledger as of"), "{info}");
+        assert!(info.contains("usage figures are over 24 h old"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        assert!(!usage.join("rates.json").exists());
+        assert!(!usage.join("billing.json").exists());
+        assert!(!usage.join(".lock").exists());
+    }
+    #[test]
+    fn malformed_settings_name_the_file_in_list_and_info() {
+        // Known-bad: list silently showing dashes, and info blaming billing.json for broken rates.json.
+        let tmp = TempDir::new().unwrap();
+        let manager =
+            ProfileManager::with_paths(tmp.path().join("switch"), tmp.path().join(".claude"))
+                .unwrap();
+        let now = Utc.with_ymd_and_hms(2030, 1, 8, 12, 0, 0).unwrap();
+        let mut registry = profile::Registry::default();
+        registry.profiles.insert(
+            "p".into(),
+            profile::Profile {
+                name: "p".into(),
+                tool: Tool::Claude,
+                email: Some("p@example.com".into()),
+                added: now,
+                last_used: None,
+            },
+        );
+        fs::write(
+            manager.base_dir.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(manager.profile_dir("p")).unwrap();
+        fs::write(
+            manager.profile_dir("p").join(".claude.json"),
+            r#"{"primaryApiKey":"synthetic"}"#,
+        )
+        .unwrap();
+        let usage = manager.base_dir.join("usage");
+        fs::create_dir_all(&usage).unwrap();
+        fs::write(
+            usage.join("hourly.json"),
+            serde_json::to_vec(&usage::metrics::Hourly {
+                version: 1,
+                generated_at: now,
+                rows: vec![],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        for file in ["billing.json", "rates.json"] {
+            fs::write(usage.join(file), b"{bad").unwrap();
+            let list = list_output(&manager, now).unwrap();
+            let info = info_output(&manager, "p", now).unwrap();
+            assert!(
+                list.contains(&format!("usage settings unreadable: {file} —")),
+                "{list}"
+            );
+            assert!(
+                info.contains(&format!("usage settings unreadable: {file} —")),
+                "{info}"
+            );
+            fs::remove_file(usage.join(file)).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod billing_cli_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+    #[test]
+    fn class_guards_refuse_every_wrong_profile_type() {
+        // Known-bad: removing a plan, rate, reset, missing-auth or Codex class guard.
+        let tmp = tempfile::tempdir().unwrap();
+        let manager =
+            ProfileManager::with_paths(tmp.path().join("switch"), tmp.path().join(".claude"))
+                .unwrap();
+        let mut registry = profile::Registry::default();
+        for (name, tool, auth) in [
+            ("plan", Tool::Claude, r#"{"oauthAccount":{}}"#),
+            ("keyed", Tool::Claude, r#"{"primaryApiKey":"synthetic"}"#),
+            ("empty", Tool::Claude, "{}"),
+            ("codex", Tool::Codex, r#"{"oauthAccount":{}}"#),
+            ("codex_key", Tool::Codex, r#"{"primaryApiKey":"synthetic"}"#),
+        ] {
+            registry.profiles.insert(
+                name.into(),
+                profile::Profile {
+                    name: name.into(),
+                    tool,
+                    email: Some(format!("{name}@example.com")),
+                    added: Utc::now(),
+                    last_used: None,
+                },
+            );
+            std::fs::create_dir_all(manager.profile_dir(name)).unwrap();
+            std::fs::write(manager.profile_dir(name).join(".claude.json"), auth).unwrap();
+        }
+        std::fs::write(
+            manager.base_dir.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        assert!(require_billing_class(&manager, "plan", false, "plans").is_ok());
+        assert!(require_billing_class(&manager, "keyed", true, "rates").is_ok());
+        assert!(require_billing_class(&manager, "plan", true, "rates").is_err());
+        assert_eq!(
+            require_billing_class(&manager, "keyed", false, "plans")
+                .unwrap_err()
+                .to_string(),
+            "keyed is not a subscription profile; plans apply to subscription profiles"
+        );
+        for name in ["empty", "codex", "codex_key"] {
+            assert!(require_billing_class(&manager, name, true, "rates").is_err());
+            assert!(require_billing_class(&manager, name, false, "plans").is_err());
+        }
+        for name in ["codex", "codex_key"] {
+            assert_eq!(
+                require_billing_class(&manager, name, false, "plans")
+                    .unwrap_err()
+                    .to_string(),
+                format!("{name} is not a Claude profile")
+            );
+        }
+        let store = usage::store(&manager, None).unwrap();
+        assert_eq!(
+            reset_action(
+                &manager,
+                &store,
+                "keyed",
+                ResetCommand::Record(None),
+                Utc::now(),
+                FixedOffset::east_opt(0).unwrap()
+            )
+            .unwrap_err()
+            .to_string(),
+            "keyed is not a subscription profile; limit resets apply to subscription profiles"
+        );
+    }
+    #[test]
+    fn reset_cli_uses_local_brackets_and_private_locked_settings() {
+        // Known-bads: treating a local date as a UTC day, allowing a per-token reset,
+        // writing billing.json world-readable, or waiting for a busy usage lock.
+        let tmp = tempfile::tempdir().unwrap();
+        let manager =
+            ProfileManager::with_paths(tmp.path().join("switch"), tmp.path().join(".claude"))
+                .unwrap();
+        let now = DateTime::parse_from_rfc3339("2030-01-11T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let offset = FixedOffset::west_opt(3 * 3600).unwrap();
+        let mut registry = profile::Registry::default();
+        for (name, auth) in [
+            ("p", r#"{"oauthAccount":{}}"#),
+            ("q", r#"{"oauthAccount":{}}"#),
+            ("k", r#"{"primaryApiKey":"synthetic"}"#),
+        ] {
+            registry.profiles.insert(
+                name.into(),
+                profile::Profile {
+                    name: name.into(),
+                    tool: Tool::Claude,
+                    email: Some(format!("{name}@example.com")),
+                    added: now,
+                    last_used: None,
+                },
+            );
+            std::fs::create_dir_all(manager.profile_dir(name)).unwrap();
+            std::fs::write(manager.profile_dir(name).join(".claude.json"), auth).unwrap();
+        }
+        std::fs::write(
+            manager.base_dir.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        let store = usage::store(&manager, None).unwrap();
+        assert_eq!(
+            reset_action(&manager, &store, "p", ResetCommand::Undo, now, offset).unwrap(),
+            "No resets recorded for p.\n"
+        );
+        assert!(!store.dir.join("billing.json").exists());
+        usage::billing::edit(&store, now, |billing| {
+            billing.profiles.insert(
+                "q".into(),
+                usage::billing::ProfileBilling {
+                    plan: Some(usage::billing::Plan {
+                        label: "Q".into(),
+                        fee_usd: 1.0,
+                    }),
+                    ..Default::default()
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            Cli::try_parse_from(["cswitch", "usage", "reset", "p", "--at", "2030-01-08"]).is_ok()
+        );
+        assert!(
+            reset_action(
+                &manager,
+                &store,
+                "k",
+                ResetCommand::Record(Some("2030-01-08")),
+                now,
+                offset
+            )
+            .is_err()
+        );
+        assert!(
+            reset_action(
+                &manager,
+                &store,
+                "p",
+                ResetCommand::Record(Some("2030-01-12")),
+                now,
+                offset
+            )
+            .is_err()
+        );
+        reset_action(
+            &manager,
+            &store,
+            "p",
+            ResetCommand::Record(Some("2030-01-08")),
+            now,
+            offset,
+        )
+        .unwrap();
+        let settings = usage::billing::read(&store.dir, now).unwrap();
+        let day = &settings.profiles["p"].limit_resets[0];
+        assert_eq!(
+            day.from,
+            DateTime::parse_from_rfc3339("2030-01-08T03:00:00Z")
+                .unwrap()
+                .to_utc()
+        );
+        assert_eq!(
+            day.to,
+            DateTime::parse_from_rfc3339("2030-01-09T03:00:00Z")
+                .unwrap()
+                .to_utc()
+        );
+        assert!(settings.profiles.contains_key("q"));
+        reset_action(
+            &manager,
+            &store,
+            "p",
+            ResetCommand::Record(Some("2030-01-08 14:30")),
+            now,
+            offset,
+        )
+        .unwrap();
+        let settings = usage::billing::read(&store.dir, now).unwrap();
+        let minute = &settings.profiles["p"].limit_resets[1];
+        assert_eq!(minute.from, minute.to);
+        assert_eq!(
+            minute.from,
+            DateTime::parse_from_rfc3339("2030-01-08T17:30:00Z")
+                .unwrap()
+                .to_utc()
+        );
+        let listed = reset_action(&manager, &store, "p", ResetCommand::List, now, offset).unwrap();
+        assert!(
+            listed.contains("1. 2030-01-08 00:00 to 2030-01-09 00:00"),
+            "{listed}"
+        );
+        assert!(
+            listed.contains("2. 2030-01-08 14:30 to 2030-01-08 14:30"),
+            "{listed}"
+        );
+        reset_action(&manager, &store, "p", ResetCommand::Undo, now, offset).unwrap();
+        assert_eq!(
+            usage::billing::read(&store.dir, now).unwrap().profiles["p"]
+                .limit_resets
+                .len(),
+            1
+        );
+        // Known-bads: append order persisted unsorted, undo removed oldest, default kept seconds.
+        reset_action(
+            &manager,
+            &store,
+            "q",
+            ResetCommand::Record(Some("2030-01-10 10:00")),
+            now,
+            offset,
+        )
+        .unwrap();
+        reset_action(
+            &manager,
+            &store,
+            "q",
+            ResetCommand::Record(Some("2030-01-07 09:00")),
+            now,
+            offset,
+        )
+        .unwrap();
+        let q = &usage::billing::read(&store.dir, now).unwrap().profiles["q"].limit_resets;
+        assert_eq!(q.len(), 2);
+        assert!(q[0].from < q[1].from);
+        assert_eq!(
+            reset_action(&manager, &store, "q", ResetCommand::List, now, offset).unwrap(),
+            "1. 2030-01-07 09:00 to 2030-01-07 09:00\n2. 2030-01-10 10:00 to 2030-01-10 10:00\n"
+        );
+        reset_action(&manager, &store, "q", ResetCommand::Undo, now, offset).unwrap();
+        let q = &usage::billing::read(&store.dir, now).unwrap().profiles["q"].limit_resets;
+        assert_eq!(q.len(), 1);
+        assert_eq!(
+            q[0].from,
+            DateTime::parse_from_rfc3339("2030-01-07T12:00:00Z")
+                .unwrap()
+                .to_utc()
+        );
+        let now_with_seconds = now + chrono::Duration::seconds(37);
+        reset_action(
+            &manager,
+            &store,
+            "q",
+            ResetCommand::Record(None),
+            now_with_seconds,
+            offset,
+        )
+        .unwrap();
+        let q = &usage::billing::read(&store.dir, now_with_seconds)
+            .unwrap()
+            .profiles["q"]
+            .limit_resets;
+        let default = q.last().unwrap();
+        assert_eq!(default.from, default.to);
+        assert_eq!(default.from.timestamp() % 60, 0);
+        let lock = store.try_lock().unwrap().unwrap();
+        assert!(
+            reset_action(
+                &manager,
+                &store,
+                "p",
+                ResetCommand::Record(None),
+                now,
+                offset
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("busy")
+        );
+        drop(lock);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(store.dir.join("billing.json"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
+    #[test]
+    fn purge_refusal_keeps_registry_and_success_removes_only_named_history() {
+        // Known-bad: registry surviving only after ledger rows were already purged,
+        // or a valid purge retaining old capacity rows for the removed name.
+        let tmp = tempfile::tempdir().unwrap();
+        let manager =
+            ProfileManager::with_paths(tmp.path().join("switch"), tmp.path().join(".claude"))
+                .unwrap();
+        let now = Utc::now();
+        let mut registry = profile::Registry::default();
+        for name in ["p", "q"] {
+            registry.profiles.insert(
+                name.into(),
+                profile::Profile {
+                    name: name.into(),
+                    tool: Tool::Claude,
+                    email: Some(format!("{name}@example.com")),
+                    added: now,
+                    last_used: None,
+                },
+            );
+            std::fs::create_dir_all(manager.profile_dir(name)).unwrap();
+        }
+        let registry_path = manager.base_dir.join("registry.json");
+        let registry_bytes = serde_json::to_vec(&registry).unwrap();
+        std::fs::write(&registry_path, &registry_bytes).unwrap();
+        let usage = manager.base_dir.join("usage");
+        std::fs::create_dir_all(&usage).unwrap();
+        let history = ["p", "q"]
+            .iter()
+            .map(|name| {
+                serde_json::json!({
+                    "profile":name,"fetched_at":"2030-01-03T00:00:00Z",
+                    "weekly":{"percent":50,"resets_at":"2030-01-08T00:00:00Z"}
+                })
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(usage.join("limits.jsonl"), &history).unwrap();
+        std::fs::write(usage.join("billing.json"), b"{bad").unwrap();
+        assert!(
+            remove_profile_with_usage(&manager, "p", true, None)
+                .unwrap_err()
+                .to_string()
+                .contains("billing.json")
+        );
+        assert_eq!(std::fs::read(&registry_path).unwrap(), registry_bytes);
+        assert_eq!(
+            std::fs::read_to_string(usage.join("limits.jsonl")).unwrap(),
+            history
+        );
+        assert!(manager.profile_dir("p").exists());
+        std::fs::write(
+            usage.join("billing.json"),
+            r#"{"version":1,"profiles":{"p":{},"q":{}}}"#,
+        )
+        .unwrap();
+        remove_profile_with_usage(&manager, "p", true, None).unwrap();
+        assert!(manager.get_profile("p").is_err());
+        assert!(manager.get_profile("q").is_ok());
+        assert_eq!(
+            usage::metrics::history(&usage)
+                .iter()
+                .map(|r| r.profile.as_str())
+                .collect::<Vec<_>>(),
+            vec!["q"]
+        );
+    }
+    #[test]
+    fn removed_topup_command_is_rejected() {
+        // Known-bad: the removed topup command still parsing.
+        assert!(Cli::try_parse_from(["cswitch", "usage", "topup", "p", "1"]).is_err());
+    }
+    #[test]
+    fn flat_and_per_type_flags_conflict_at_parse_time() {
+        // Known-bad: accepting both flat and per-type prices and silently choosing one.
+        assert!(
+            Cli::try_parse_from([
+                "cswitch", "usage", "rate", "p", "--flat", "1", "--input", "2"
+            ])
+            .is_err()
+        );
+    }
+    #[test]
+    fn plan_usage_block_shows_fee_and_list_value_without_spend() {
+        // Known-bad: treating a subscription's list value as spent or adding its fee per request.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = DateTime::parse_from_rfc3339("2030-01-08T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let hourly = usage::metrics::Hourly {
+            version: 1,
+            generated_at: now,
+            rows: vec![usage::metrics::Bucket {
+                profile: "p".into(),
+                hour: now - chrono::Duration::hours(1),
+                model: "claude-opus-5".into(),
+                speed: None,
+                requests: 1,
+                input: 1_000_000,
+                output: 0,
+                cache_write_5m: 0,
+                cache_write_1h: 0,
+                cache_read: 0,
+            }],
+        };
+        std::fs::write(
+            dir.join("hourly.json"),
+            serde_json::to_vec(&hourly).unwrap(),
+        )
+        .unwrap();
+        let settings = usage::billing::Billing {
+            version: 1,
+            profiles: std::collections::BTreeMap::from([(
+                "p".into(),
+                usage::billing::ProfileBilling {
+                    plan: Some(usage::billing::Plan {
+                        label: "Pro".into(),
+                        fee_usd: 2.0,
+                    }),
+                    ..Default::default()
+                },
+            )]),
+        };
+        std::fs::write(
+            dir.join("billing.json"),
+            serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+        let text = usage_info(
+            dir,
+            "p",
+            &key::AuthMode::Subscription,
+            now,
+            FixedOffset::east_opt(0).unwrap(),
+            &Limits::NoSnapshot,
+        );
+        assert!(text.contains("$5.00 list price"), "{text}");
+        assert!(
+            text.contains("Pro · $2.00/mo · last 30 days $5.00 of list-price usage (2× the fee)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Effective: $2.00 per 1M tokens over 30 days (fee ÷ tokens)"),
+            "{text}"
+        );
+        assert!(!text.contains("spent"), "{text}");
+        let empty = usage::metrics::Hourly {
+            rows: vec![],
+            ..hourly
+        };
+        std::fs::write(dir.join("hourly.json"), serde_json::to_vec(&empty).unwrap()).unwrap();
+        let no_tokens = usage_info(
+            dir,
+            "p",
+            &key::AuthMode::Subscription,
+            now,
+            FixedOffset::east_opt(0).unwrap(),
+            &Limits::NoSnapshot,
+        );
+        assert!(!no_tokens.contains("Effective:"), "{no_tokens}"); // Known-bad: fee ÷ zero tokens.
+    }
+    #[test]
+    fn plan_capacity_line_shows_reset_range_and_waiting_reason() {
+        // Known-bads: doubling the capacity in info, omitting the reset range,
+        // or inverting the waiting-for-ingest condition.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let at = |text: &str| DateTime::parse_from_rfc3339(text).unwrap().to_utc();
+        let now = at("2030-01-07T12:00:00Z");
+        let bucket = |hour: &str| usage::metrics::Bucket {
+            profile: "p".into(),
+            hour: at(hour),
+            model: "claude-opus-5".into(),
+            speed: None,
+            requests: 1,
+            input: 1_000_000,
+            output: 0,
+            cache_write_5m: 0,
+            cache_write_1h: 0,
+            cache_read: 0,
+        };
+        let mut hourly = usage::metrics::Hourly {
+            version: 1,
+            generated_at: at("2030-01-07T00:00:00Z"),
+            rows: vec![
+                bucket("2030-01-02T00:00:00Z"),
+                bucket("2030-01-05T00:00:00Z"),
+                bucket("2030-01-06T00:00:00Z"),
+            ],
+        };
+        std::fs::write(
+            dir.join("hourly.json"),
+            serde_json::to_vec(&hourly).unwrap(),
+        )
+        .unwrap();
+        let reset = usage::billing::parse_reset_bracket(
+            Some("2030-01-04"),
+            now,
+            FixedOffset::west_opt(3 * 3600).unwrap(),
+        )
+        .unwrap();
+        let mut billing = usage::billing::Billing {
+            version: 1,
+            profiles: std::collections::BTreeMap::from([(
+                "p".into(),
+                usage::billing::ProfileBilling {
+                    plan: Some(usage::billing::Plan {
+                        label: "Pro".into(),
+                        fee_usd: 20.0,
+                    }),
+                    limit_resets: vec![reset],
+                    ..Default::default()
+                },
+            )]),
+        };
+        std::fs::write(
+            dir.join("billing.json"),
+            serde_json::to_vec(&billing).unwrap(),
+        )
+        .unwrap();
+        let rows = [
+            usage::metrics::LimitRow {
+                profile: "p".into(),
+                fetched_at: at("2030-01-03T00:00:00Z"),
+                weekly: usage::metrics::Weekly {
+                    percent: 100.0,
+                    resets_at: at("2030-01-08T00:00:00Z"),
+                    window_started_at: None,
+                },
+            },
+            usage::metrics::LimitRow {
+                profile: "p".into(),
+                fetched_at: at("2030-01-06T00:00:00Z"),
+                weekly: usage::metrics::Weekly {
+                    percent: 60.0,
+                    resets_at: at("2030-01-08T00:00:00Z"),
+                    window_started_at: None,
+                },
+            },
+        ];
+        let history = rows
+            .iter()
+            .map(|row| serde_json::to_string(row).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(dir.join("limits.jsonl"), history).unwrap();
+        let offset = FixedOffset::west_opt(3 * 3600).unwrap();
+        let text = usage_info(
+            dir,
+            "p",
+            &key::AuthMode::Subscription,
+            now,
+            offset,
+            &Limits::NoSnapshot,
+        );
+        assert!(text.contains("Capacity:  weekly limit ≈ $8–$17 of list-price usage (est. from 60% at 01-05 21:00, after the reset on 01-04; last 4 estimates $5–$17)"),"{text}");
+        std::fs::remove_file(dir.join("limits.jsonl")).unwrap();
+        hourly.generated_at = at("2030-01-06T00:00:00Z");
+        std::fs::write(
+            dir.join("hourly.json"),
+            serde_json::to_vec(&hourly).unwrap(),
+        )
+        .unwrap();
+        let live = parse_limits(&serde_json::json!({"cachedUsageUtilization":{
+            "fetchedAtMs":at("2030-01-07T00:00:00Z").timestamp_millis(),
+            "utilization":{"limits":[{"kind":"weekly_all","group":"weekly","percent":50,
+                "resets_at":"2030-01-08T00:00:00Z"}]}}}));
+        let waiting = usage_info(dir, "p", &key::AuthMode::Subscription, now, offset, &live);
+        assert!(
+            waiting.contains("Capacity:  not enough data yet (waiting for an ingest)"),
+            "{waiting}"
+        );
+        billing.profiles.get_mut("p").unwrap().limit_resets.clear();
+        std::fs::write(
+            dir.join("billing.json"),
+            serde_json::to_vec(&billing).unwrap(),
+        )
+        .unwrap();
+        let long = [
+            usage::metrics::LimitRow {
+                profile: "p".into(),
+                fetched_at: at("2029-12-31T00:00:00Z"),
+                weekly: usage::metrics::Weekly {
+                    percent: 80.0,
+                    resets_at: at("2030-01-08T00:00:00Z"),
+                    window_started_at: None,
+                },
+            },
+            usage::metrics::LimitRow {
+                profile: "p".into(),
+                fetched_at: at("2030-01-05T00:00:00Z"),
+                weekly: usage::metrics::Weekly {
+                    percent: 30.0,
+                    resets_at: at("2030-01-08T00:00:00Z"),
+                    window_started_at: None,
+                },
+            },
+        ];
+        let history = long
+            .iter()
+            .map(|row| serde_json::to_string(row).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(dir.join("limits.jsonl"), history).unwrap();
+        let hinted = usage_info(
+            dir,
+            "p",
+            &key::AuthMode::Subscription,
+            now,
+            offset,
+            &Limits::NoSnapshot,
+        );
+        assert!(hinted.contains("Reset:     detected between 12-30 21:00 and 01-04 21:00 — record it with cswitch usage reset p --at <YYYY-MM-DD>"),"{hinted}");
+    }
+    #[test]
+    fn equal_reset_capacity_ends_print_once_but_date_bracket_prints_range() {
+        // Known-bad: minute-form reset renders $150–$150; date bracket loses its range.
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().to_utc();
+        let now = at("2030-01-07T12:00:00Z");
+        let bucket = |s: &str| usage::metrics::Bucket {
+            profile: "p".into(),
+            hour: at(s),
+            model: "claude-opus-5".into(),
+            speed: None,
+            requests: 1,
+            input: 1_000_000,
+            output: 0,
+            cache_write_5m: 0,
+            cache_write_1h: 0,
+            cache_read: 0,
+        };
+        fs::write(
+            dir.join("hourly.json"),
+            serde_json::to_vec(&usage::metrics::Hourly {
+                version: 1,
+                generated_at: now,
+                rows: vec![
+                    bucket("2030-01-04T13:00:00Z"),
+                    bucket("2030-01-06T00:00:00Z"),
+                ],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("limits.jsonl"),
+            serde_json::json!({"profile":"p","fetched_at":"2030-01-06T00:00:00Z",
+                "weekly":{"percent":50,"resets_at":"2030-01-08T00:00:00Z"}})
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+        let render = |reset| {
+            fs::write(
+                dir.join("billing.json"),
+                serde_json::to_vec(&usage::billing::Billing {
+                    version: 1,
+                    profiles: std::collections::BTreeMap::from([(
+                        "p".into(),
+                        usage::billing::ProfileBilling {
+                            limit_resets: vec![reset],
+                            ..Default::default()
+                        },
+                    )]),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            usage_info(
+                dir,
+                "p",
+                &key::AuthMode::Subscription,
+                now,
+                FixedOffset::east_opt(0).unwrap(),
+                &Limits::NoSnapshot,
+            )
+        };
+        let minute = at("2030-01-04T12:00:00Z");
+        let point = render(usage::billing::LimitReset {
+            from: minute,
+            to: minute,
+        });
+        assert!(
+            point.contains("weekly limit ≈ $20 of list-price usage"),
+            "{point}"
+        );
+        assert!(point.contains("after the reset on 01-04"), "{point}");
+        assert!(!point.contains("weekly limit ≈ $20–$20"), "{point}");
+        let range = render(usage::billing::LimitReset {
+            from: at("2030-01-04T00:00:00Z"),
+            to: at("2030-01-05T00:00:00Z"),
+        });
+        assert!(
+            range.contains("weekly limit ≈ $10–$20 of list-price usage"),
+            "{range}"
+        );
+    }
+    #[test]
+    fn effective_rate_needs_priced_spend_and_marks_partial_spend() {
+        // Known-bads: $0.00* when all tokens are unpriced; dropping * for mixed spend.
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let now = DateTime::parse_from_rfc3339("2030-01-08T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let bucket = |model: &str| usage::metrics::Bucket {
+            profile: "p".into(),
+            hour: now - chrono::Duration::hours(1),
+            model: model.into(),
+            speed: None,
+            requests: 1,
+            input: 1_000_000,
+            output: 0,
+            cache_write_5m: 0,
+            cache_write_1h: 0,
+            cache_read: 0,
+        };
+        fs::write(
+            dir.join("billing.json"),
+            serde_json::json!({"version":1,"profiles":{"p":{"rate":{"model_prefixes":["acme/priced"],"flat":1.0}}}}).to_string(),
+        )
+        .unwrap();
+        let render = |rows| {
+            fs::write(
+                dir.join("hourly.json"),
+                serde_json::to_vec(&usage::metrics::Hourly {
+                    version: 1,
+                    generated_at: now,
+                    rows,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            usage_info(
+                dir,
+                "p",
+                &key::AuthMode::ApiKey(None),
+                now,
+                FixedOffset::east_opt(0).unwrap(),
+                &Limits::NoSnapshot,
+            )
+        };
+        let unpriced = render(vec![bucket("acme/unknown")]);
+        assert!(!unpriced.contains("Effective:"), "{unpriced}");
+        let mixed = render(vec![bucket("acme/unknown"), bucket("acme/priced")]);
+        assert!(
+            mixed.contains("Effective: $0.50* per 1M tokens over 30 days"),
+            "{mixed}"
+        );
+    }
+    #[test]
+    fn effective_spend_and_rate_line_keep_subdollar_precision() {
+        // Known-bad: rounding rate 0.135 to cents or dividing by a million twice.
+        let tmp = tempfile::tempdir().unwrap();
+        let now = DateTime::parse_from_rfc3339("2030-01-08T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let mut hourly = usage::metrics::Hourly {
+            version: 1,
+            generated_at: now,
+            rows: vec![usage::metrics::Bucket {
+                profile: "p".into(),
+                hour: now - chrono::Duration::hours(1),
+                model: "acme/model".into(),
+                speed: None,
+                requests: 1,
+                input: 1_000_000,
+                output: 0,
+                cache_write_5m: 0,
+                cache_write_1h: 0,
+                cache_read: 0,
+            }],
+        };
+        std::fs::write(
+            tmp.path().join("hourly.json"),
+            serde_json::to_vec(&hourly).unwrap(),
+        )
+        .unwrap();
+        let billing = usage::billing::Billing {
+            version: 1,
+            profiles: std::collections::BTreeMap::from([(
+                "p".into(),
+                usage::billing::ProfileBilling {
+                    rate: Some(usage::billing::Rate {
+                        model_prefixes: vec!["acme/".into()],
+                        price: usage::billing::RatePrice::Flat { flat: 0.135 },
+                    }),
+                    ..Default::default()
+                },
+            )]),
+        };
+        std::fs::write(
+            tmp.path().join("billing.json"),
+            serde_json::to_vec(&billing).unwrap(),
+        )
+        .unwrap();
+        let render = || {
+            usage_info(
+                tmp.path(),
+                "p",
+                &key::AuthMode::ApiKey(None),
+                now,
+                FixedOffset::east_opt(0).unwrap(),
+                &Limits::NoSnapshot,
+            )
+        };
+        let text = render();
+        assert!(
+            text.contains("Rate:      $0.135 per 1M tokens, flat"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Effective: $0.135 per 1M tokens over 30 days (spend ÷ tokens)"),
+            "{text}"
+        );
+        std::fs::write(
+            tmp.path().join("billing.json"),
+            serde_json::json!({"version":1,"profiles":{"p":{"rate":{
+                "input":0.1,"output":0.2,"cache_write_5m":0.3,
+                "cache_write_1h":0.4,"cache_read":0.075}}}})
+            .to_string(),
+        )
+        .unwrap();
+        let typed = render();
+        assert!(typed.contains("read $0.075"), "{typed}"); // Known-bad: money() rounds the rate to cents.
+        hourly.rows.clear();
+        std::fs::write(
+            tmp.path().join("hourly.json"),
+            serde_json::to_vec(&hourly).unwrap(),
+        )
+        .unwrap();
+        assert!(!render().contains("Effective:")); // Known-bad: dividing by zero tokens.
+    }
+}
+
+#[cfg(test)]
+mod billing_list_variants_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use std::fs;
+    #[test]
+    fn ten_day_bucket_counts_in_thirty_day_list_and_info_only() {
+        // Known-bad: the 30D list cell reading the seven-day window.
+        let tmp = tempfile::tempdir().unwrap();
+        let manager =
+            ProfileManager::with_paths(tmp.path().join("switch"), tmp.path().join(".claude"))
+                .unwrap();
+        let now = Utc.with_ymd_and_hms(2030, 2, 1, 12, 0, 0).unwrap();
+        let mut registry = profile::Registry::default();
+        registry.profiles.insert(
+            "p".into(),
+            profile::Profile {
+                name: "p".into(),
+                tool: Tool::Claude,
+                email: Some("p@example.com".into()),
+                added: now,
+                last_used: None,
+            },
+        );
+        fs::write(
+            manager.base_dir.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(manager.profile_dir("p")).unwrap();
+        fs::write(
+            manager.profile_dir("p").join(".claude.json"),
+            r#"{"oauthAccount":{}}"#,
+        )
+        .unwrap();
+        let usage = manager.base_dir.join("usage");
+        fs::create_dir_all(&usage).unwrap();
+        let hourly = usage::metrics::Hourly {
+            version: 1,
+            generated_at: now,
+            rows: vec![usage::metrics::Bucket {
+                profile: "p".into(),
+                hour: now - chrono::Duration::days(10),
+                model: "claude-opus-5".into(),
+                speed: None,
+                requests: 1,
+                input: 1_000_000,
+                output: 0,
+                cache_write_5m: 0,
+                cache_write_1h: 0,
+                cache_read: 0,
+            }],
+        };
+        fs::write(
+            usage.join("hourly.json"),
+            serde_json::to_vec(&hourly).unwrap(),
+        )
+        .unwrap();
+        let list = list_output(&manager, now).unwrap();
+        let info = info_output(&manager, "p", now).unwrap();
+        assert!(
+            list.lines()
+                .any(|line| line.starts_with("p ") && line.contains("~$5.00")),
+            "{list}"
+        );
+        let seven = info
+            .lines()
+            .find(|line| line.trim_start().starts_with("7 days"))
+            .unwrap();
+        let thirty = info
+            .lines()
+            .find(|line| line.trim_start().starts_with("30 days"))
+            .unwrap();
+        assert!(seven.contains("— list price"), "{seven}");
+        assert!(thirty.contains("$5.00 list price"), "{thirty}");
+    }
+    #[test]
+    fn wide_list_and_every_money_cell_variant_fit_120_columns() {
+        // Known-bad: a 121-column row or assuming every Claude request has a price.
+        let tmp = tempfile::tempdir().unwrap();
+        let manager =
+            ProfileManager::with_paths(tmp.path().join("switch"), tmp.path().join(".claude"))
+                .unwrap();
+        let now = Utc.with_ymd_and_hms(2030, 1, 8, 12, 0, 0).unwrap();
+        let long = "abcdefghijklmnopqrst";
+        let mut registry = profile::Registry::default();
+        for (name, auth) in [
+            (long, "{\"primaryApiKey\":\"synthetic\"}"),
+            ("keyed", "{\"primaryApiKey\":\"synthetic\"}"),
+            ("plan", "{\"oauthAccount\":{}}"),
+            ("other", "{}"),
+        ] {
+            registry.profiles.insert(
+                name.into(),
+                profile::Profile {
+                    name: name.into(),
+                    tool: Tool::Claude,
+                    email: Some("forty.characters.long.address@example.com".into()),
+                    added: now,
+                    last_used: None,
+                },
+            );
+            fs::create_dir_all(manager.profile_dir(name)).unwrap();
+            fs::write(manager.profile_dir(name).join(".claude.json"), auth).unwrap();
+        }
+        // Known-bad: a fresh snapshot says "seconds ago", overflowing a 10-wide AS OF column.
+        fs::write(
+            manager.profile_dir("plan").join(".claude.json"),
+            serde_json::json!({
+                "oauthAccount": {},
+                "cachedUsageUtilization": {
+                    "fetchedAtMs": now.timestamp_millis() - 30_000,
+                    "utilization": {"limits": [{"kind":"weekly_all", "group":"weekly", "percent":50,
+                        "resets_at":"2030-01-10T12:00:00Z"}]}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            manager.base_dir.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        let usage = manager.base_dir.join("usage");
+        fs::create_dir_all(&usage).unwrap();
+        let row = |profile: &str, model: &str| usage::metrics::Bucket {
+            profile: profile.into(),
+            hour: now - chrono::Duration::hours(1),
+            model: model.into(),
+            speed: None,
+            requests: 1,
+            input: 1_000_000,
+            output: 0,
+            cache_write_5m: 0,
+            cache_write_1h: 0,
+            cache_read: 0,
+        };
+        let mut plan_row = row("plan", "claude-opus-5");
+        plan_row.input = 2_469_120_000; // Known-bad: $12,345.60 rendered with cents or no comma.
+        let hourly = usage::metrics::Hourly {
+            version: 1,
+            generated_at: now,
+            rows: vec![
+                row(long, "unknown"),
+                row("keyed", "acme/claude-x.5"),
+                plan_row,
+                row("other", "claude-opus-5"),
+                row("other", "unknown"),
+            ],
+        };
+        fs::write(
+            usage.join("hourly.json"),
+            serde_json::to_vec(&hourly).unwrap(),
+        )
+        .unwrap();
+        let mut rates = usage::rates::seed();
+        rates
+            .aliases
+            .insert("acme/claude-x.5".into(), "claude-opus-5".into());
+        fs::write(
+            usage.join("rates.json"),
+            serde_json::to_vec(&rates).unwrap(),
+        )
+        .unwrap();
+        fs::write(usage.join("billing.json"),r#"{"version":1,"profiles":{"keyed":{"rate":{"model_prefixes":["acme/"],"flat":1.0}}}}"#).unwrap();
+        let out = list_output(&manager, now).unwrap();
+        assert!(out.lines().all(|line| line.chars().count() <= 120), "{out}");
+        assert!(
+            out.lines()
+                .any(|line| line.starts_with(long) && line.contains("$*")),
+            "{out}"
+        );
+        assert!(
+            out.lines()
+                .any(|line| line.starts_with("plan ") && line.contains("~$12,346")),
+            "{out}"
+        );
+        let keyed = out.lines().find(|line| line.starts_with("keyed ")).unwrap();
+        assert!(
+            keyed.contains("$1.00") && !keyed.contains("$5.00"),
+            "{keyed}"
+        ); // Known-bad: per-token cell using list value.
+        assert!(
+            out.lines()
+                .any(|line| line.starts_with("other ") && line.contains("~$5.00*")),
+            "{out}"
+        );
+        assert!(out.contains("30D $ = last 30 days"));
     }
 }
