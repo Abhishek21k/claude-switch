@@ -1,3 +1,4 @@
+mod agy;
 mod atomic;
 mod codex;
 mod exe;
@@ -22,8 +23,8 @@ use std::path::Path;
 #[derive(Parser)]
 #[command(
     name = "cswitch",
-    about = "Multi-account profile manager for Claude Code and Codex",
-    long_about = "Manage Claude Code and Codex accounts using isolated profile directories.",
+    about = "Multi-account profile manager for Claude Code, Codex and Antigravity",
+    long_about = "Manage Claude Code, Codex and Antigravity accounts using isolated profile directories.",
     version,
     after_help = "\
 Quick start:
@@ -81,7 +82,7 @@ enum Commands {
         /// Off by default: separate sessions per profile are usually the point.
         #[arg(long)]
         include_history: bool,
-        /// Tool to log in to; Codex always starts a new login and cannot copy an account
+        /// Tool to log in to; Codex and Antigravity always start a new login
         #[arg(long, value_enum, default_value_t = ToolChoice::Claude)]
         tool: ToolChoice,
     },
@@ -125,6 +126,9 @@ enum Commands {
         /// Also delete this profile's token ledger rows, billing settings and limit history
         #[arg(long)]
         purge_usage: bool,
+        /// Confirm deletion of local files in an Antigravity profile's HOME
+        #[arg(long)]
+        force: bool,
     },
 
     /// Launch the selected profile's tool
@@ -191,6 +195,8 @@ enum Commands {
 enum ToolChoice {
     Claude,
     Codex,
+    #[value(alias = "agy")]
+    Antigravity,
 }
 
 #[derive(Subcommand)]
@@ -352,16 +358,20 @@ fn main() -> Result<()> {
             force,
             include_history,
             tool,
-        }) => {
-            if tool == ToolChoice::Codex {
+        }) => match tool {
+            ToolChoice::Claude => handle_add(&manager, &name, force, include_history)?,
+            ToolChoice::Codex | ToolChoice::Antigravity => {
                 if force || include_history {
-                    anyhow::bail!("Codex login does not support --force or --include-history.");
+                    anyhow::bail!("This login does not support --force or --include-history.");
                 }
-                report_login(&name, &manager.login_codex_profile(&name)?);
-            } else {
-                handle_add(&manager, &name, force, include_history)?;
+                let outcome = match tool {
+                    ToolChoice::Codex => manager.login_codex_profile(&name)?,
+                    ToolChoice::Antigravity => manager.login_agy_profile(&name)?,
+                    ToolChoice::Claude => unreachable!(),
+                };
+                report_login(&name, &outcome);
             }
-        }
+        },
 
         Some(Commands::Login {
             name,
@@ -370,13 +380,18 @@ fn main() -> Result<()> {
             console,
             tool,
         }) => {
-            if tool == ToolChoice::Codex {
+            if tool != ToolChoice::Claude {
                 if console || email.is_some() || include_history {
                     anyhow::bail!(
-                        "Codex login does not support --console, --email or --include-history."
+                        "This login does not support --console, --email or --include-history."
                     );
                 }
-                report_login(&name, &manager.login_codex_profile(&name)?);
+                let outcome = match tool {
+                    ToolChoice::Codex => manager.login_codex_profile(&name)?,
+                    ToolChoice::Antigravity => manager.login_agy_profile(&name)?,
+                    ToolChoice::Claude => unreachable!(),
+                };
+                report_login(&name, &outcome);
                 return Ok(());
             }
             let method = if console {
@@ -457,10 +472,14 @@ fn main() -> Result<()> {
             ),
         },
 
-        Some(Commands::Remove { name, purge_usage }) => {
+        Some(Commands::Remove {
+            name,
+            purge_usage,
+            force,
+        }) => {
             profile::validate_profile_component(&name)?;
             let directory = std::env::var_os("CSWITCH_USAGE_DIR").map(std::path::PathBuf::from);
-            match remove_profile_with_usage(&manager, &name, purge_usage, directory) {
+            match remove_profile_with_usage(&manager, &name, purge_usage, force, directory) {
                 Ok(_) => println!("Profile '{}' removed.", name),
                 Err(e) => {
                     eprintln!("Error: {}", e);
@@ -660,14 +679,288 @@ fn remove_profile_with_usage(
     manager: &ProfileManager,
     name: &str,
     purge_usage: bool,
+    force: bool,
     directory: Option<std::path::PathBuf>,
 ) -> Result<()> {
+    profile::validate_profile_component(name)?;
+    let registry = manager.load_registry()?;
+    let Some(profile) = registry.profiles.get(name) else {
+        return manager.remove_interrupted_login(name);
+    };
+    if profile.tool == Tool::Antigravity && !force {
+        let local = manager
+            .agy_farm_health(name)
+            .map_err(|error| anyhow::anyhow!(
+                "Profile '{name}' HOME could not be checked: {error}. Run: cswitch remove {name} --force"
+            ))?
+            .local;
+        if !local.is_empty() {
+            anyhow::bail!(
+                "Profile '{name}' has local HOME entries: {}. Removing the profile deletes them. Run: cswitch remove {name} --force",
+                agy::local_summary(&local, 10)
+            );
+        }
+    }
     if purge_usage {
-        manager.get_profile(name)?;
         let store = usage::store(manager, directory)?;
         usage::billing::purge(&store, name)?;
     }
     manager.remove_profile(name)
+}
+
+#[cfg(all(test, unix))]
+mod agy_remove_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    fn setup(tool: Tool) -> (TempDir, ProfileManager) {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager =
+            ProfileManager::with_paths(tmp.path().join("switch"), tmp.path().join("real/.claude"))
+                .unwrap();
+        let mut registry = manager.load_registry().unwrap();
+        registry.profiles.insert(
+            "g".into(),
+            profile::Profile {
+                name: "g".into(),
+                tool,
+                email: None,
+                added: Utc::now(),
+                last_used: None,
+            },
+        );
+        fs::write(
+            manager.base_dir.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(manager.profile_dir("g").join("home/.gemini")).unwrap();
+        (tmp, manager)
+    }
+
+    #[test]
+    fn interrupted_login_remove_command_clears_only_marked_profiles() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let manager = ProfileManager::with_base_dir(home.join(".claude-switch")).unwrap();
+        fs::create_dir(home.join("project")).unwrap();
+        fs::write(home.join("project/real"), b"real HOME bytes").unwrap();
+
+        let unmanaged = manager.profile_dir("unmanaged");
+        fs::create_dir(&unmanaged).unwrap();
+        fs::write(unmanaged.join(".keep"), b"unmanaged").unwrap();
+        let error = remove_profile_with_usage(&manager, "unmanaged", false, false, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("not registered") && error.contains("left alone"),
+            "{error}"
+        );
+        assert!(error.contains(&unmanaged.display().to_string()), "{error}");
+        assert_eq!(fs::read(unmanaged.join(".keep")).unwrap(), b"unmanaged");
+
+        for tool in ["antigravity", "codex"] {
+            let dir = manager.profile_dir(tool);
+            fs::create_dir(&dir).unwrap();
+            fs::write(
+                dir.join(".cswitch-login-stage"),
+                format!("{tool}\n{tool}\n"),
+            )
+            .unwrap();
+            symlink(home.join("project"), dir.join("linked-project")).unwrap();
+
+            remove_profile_with_usage(&manager, tool, false, false, None).unwrap();
+
+            assert!(!dir.exists());
+            assert!(!manager.base_dir.join("registry.json").exists());
+            assert_eq!(
+                fs::read(home.join("project/real")).unwrap(),
+                b"real HOME bytes"
+            );
+            assert_eq!(fs::read_dir(home.join("project")).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn agy_remove_refuses_local_before_purging_usage_and_force_removes() {
+        // Known-bad: no local-entry check, or a check after the usage purge.
+        let (tmp, manager) = setup(Tool::Antigravity);
+        let home = manager.profile_dir("g").join("home");
+        fs::write(home.join("local-note"), b"keep exactly").unwrap();
+        let usage = tmp.path().join("usage");
+        fs::create_dir(&usage).unwrap();
+        let usage_path = usage.join("billing.json");
+        fs::write(&usage_path, b"{bad").unwrap();
+        let registry_path = manager.base_dir.join("registry.json");
+        let registry_before = fs::read(&registry_path).unwrap();
+        let error = remove_profile_with_usage(&manager, "g", true, false, Some(usage))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("local-note") && error.contains("cswitch remove g --force"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&registry_path).unwrap(), registry_before);
+        assert_eq!(fs::read(&usage_path).unwrap(), b"{bad");
+        assert_eq!(fs::read(home.join("local-note")).unwrap(), b"keep exactly");
+        assert!(manager.profile_dir("g").exists());
+
+        let real_entry = tmp.path().join("real-entry");
+        fs::write(&real_entry, b"real intact").unwrap();
+        symlink(&real_entry, home.join("linked")).unwrap();
+        remove_profile_with_usage(&manager, "g", false, true, None).unwrap();
+        assert!(!manager.profile_dir("g").exists());
+        assert!(manager.get_profile("g").is_err());
+        assert_eq!(fs::read(real_entry).unwrap(), b"real intact");
+    }
+
+    #[test]
+    fn agy_remove_accepts_links_and_gemini_without_force() {
+        // Known-bad: .gemini or farm links counted as local entries.
+        let (tmp, manager) = setup(Tool::Antigravity);
+        let real_entry = tmp.path().join("real-entry");
+        fs::write(&real_entry, b"real intact").unwrap();
+        symlink(&real_entry, manager.profile_dir("g").join("home/linked")).unwrap();
+        remove_profile_with_usage(&manager, "g", false, false, None).unwrap();
+        assert_eq!(fs::read(real_entry).unwrap(), b"real intact");
+        assert!(manager.get_profile("g").is_err());
+    }
+
+    #[test]
+    fn agy_remove_requires_force_for_missing_or_linked_home() {
+        // A missing or linked HOME also means its local entries could not be checked.
+        for linked in [false, true] {
+            let (tmp, manager) = setup(Tool::Antigravity);
+            let home = manager.profile_dir("g").join("home");
+            fs::remove_dir_all(&home).unwrap();
+            let outside = tmp.path().join("outside");
+            if linked {
+                fs::create_dir(&outside).unwrap();
+                fs::write(outside.join("keep"), b"outside intact").unwrap();
+                symlink(&outside, &home).unwrap();
+            }
+            let error = remove_profile_with_usage(&manager, "g", false, false, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("HOME could not be checked"), "{error}");
+            assert!(manager.get_profile("g").is_ok());
+            assert!(manager.profile_dir("g").is_dir());
+            remove_profile_with_usage(&manager, "g", false, true, None).unwrap();
+            assert!(manager.get_profile("g").is_err());
+            assert!(!manager.profile_dir("g").exists());
+            if linked {
+                assert_eq!(fs::read(outside.join("keep")).unwrap(), b"outside intact");
+            }
+        }
+    }
+
+    #[test]
+    fn agy_remove_requires_force_for_an_unreadable_home() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (tmp, manager) = setup(Tool::Antigravity);
+        let profile = manager.profile_dir("g");
+        let home = profile.join("home");
+        let real = tmp.path().join("fake-real-home");
+        fs::create_dir_all(real.join("work/nested")).unwrap();
+        fs::write(real.join("work/nested/entry"), b"keep these bytes").unwrap();
+        fs::write(real.join("top"), b"keep these too").unwrap();
+        agy::link_farm(&real, &profile).unwrap();
+        fs::write(home.join("local"), b"local bytes").unwrap();
+        let registry = manager.base_dir.join("registry.json");
+        let original = fs::read(&registry).unwrap();
+        let permissions = fs::metadata(&home).unwrap().permissions();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = remove_profile_with_usage(&manager, "g", false, false, None);
+        fs::set_permissions(&home, permissions).unwrap();
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("HOME could not be checked"), "{error}");
+        assert!(error.contains("cswitch remove g --force"), "{error}");
+        assert_eq!(fs::read(registry).unwrap(), original);
+        assert_eq!(fs::read(home.join("local")).unwrap(), b"local bytes");
+        assert_eq!(fs::read_link(home.join("work")).unwrap(), real.join("work"));
+
+        remove_profile_with_usage(&manager, "g", false, true, None).unwrap();
+        assert!(!profile.exists());
+        assert!(manager.get_profile("g").is_err());
+        assert_eq!(
+            fs::read(real.join("work/nested/entry")).unwrap(),
+            b"keep these bytes"
+        );
+        assert_eq!(fs::read(real.join("top")).unwrap(), b"keep these too");
+    }
+
+    #[test]
+    fn remove_force_is_optional_for_existing_tools() {
+        // Known-bad: applying the Antigravity local-entry guard to Claude or Codex.
+        for tool in [Tool::Claude, Tool::Codex] {
+            let (_tmp, manager) = setup(tool);
+            fs::write(
+                manager.profile_dir("g").join("home/local-note"),
+                b"only here",
+            )
+            .unwrap();
+            remove_profile_with_usage(&manager, "g", false, false, None).unwrap();
+            assert!(manager.get_profile("g").is_err());
+        }
+    }
+
+    #[test]
+    fn local_summary_is_sorted_and_bounded() {
+        // Known-bad: raw unsorted names or an unbounded refusal message.
+        let entries = (0..12)
+            .rev()
+            .map(|n| format!("entry-{n:02}"))
+            .collect::<Vec<_>>();
+        let summary = agy::local_summary(&entries, 10);
+        assert!(summary.starts_with("entry-00, entry-01"));
+        assert!(summary.ends_with("entry-09, and 2 more"));
+    }
+
+    #[test]
+    fn agy_remove_refusal_wires_the_ten_entry_limit() {
+        // Known-bad: the CLI passes a limit other than ten to local_summary.
+        let (_tmp, manager) = setup(Tool::Antigravity);
+        let home = manager.profile_dir("g").join("home");
+        for index in 0..12 {
+            fs::write(home.join(format!("local-{index:02}")), b"local").unwrap();
+        }
+        let message = remove_profile_with_usage(&manager, "g", false, false, None)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(message.matches("local-").count(), 10, "{message}");
+        assert!(message.contains("local-00, local-01"), "{message}");
+        assert!(
+            message.contains("local-09, and 2 more. Removing"),
+            "{message}"
+        );
+        assert!(!message.contains("local-10") && !message.contains("local-11"));
+        assert!(manager.profile_dir("g").exists());
+    }
+
+    #[test]
+    fn local_control_characters_are_sanitized_in_remove_and_info() {
+        // Known-bad: newline, tab or escape in a local filename reaches terminal output.
+        let (_tmp, manager) = setup(Tool::Antigravity);
+        let name = "line\nwith\ttab\x1besc";
+        fs::write(manager.profile_dir("g").join("home").join(name), b"local").unwrap();
+        let refusal = remove_profile_with_usage(&manager, "g", false, false, None)
+            .unwrap_err()
+            .to_string();
+        let info = info_output(&manager, "g", Utc::now()).unwrap();
+        for output in [refusal, info] {
+            assert!(output.contains("line with tab esc"), "{output:?}");
+            assert!(!output.contains("line\nwith"), "{output:?}");
+            assert!(
+                !output.contains('\t') && !output.contains('\x1b'),
+                "{output:?}"
+            );
+        }
+    }
 }
 
 fn require_billing_class(
@@ -759,7 +1052,7 @@ fn info_output(manager: &ProfileManager, name: &str, now: DateTime<Utc>) -> Resu
         "Name:      {}\nTool:      {}\nEmail:     {}\n",
         profile.name,
         profile.tool.label(),
-        profile.email.as_deref().unwrap_or("unknown")
+        profile.email.as_deref().unwrap_or("—")
     );
     if profile.tool == Tool::Claude {
         let claude = read_claude_json(&dir);
@@ -790,6 +1083,27 @@ fn info_output(manager: &ProfileManager, name: &str, now: DateTime<Utc>) -> Resu
                 .and_then(|identity| identity.plan_type)
                 .unwrap_or_else(|| "—".into());
             output.push_str(&format!("Plan:      {plan}\n"));
+        } else if profile.tool == Tool::Antigravity {
+            output.push_str(&format!(
+                "Home:      {}\n",
+                agy::profile_home(&dir).display()
+            ));
+            match manager.agy_farm_health(name) {
+                Ok(health) => {
+                    output.push_str(&format!(
+                        "Farm:      {} {}, {} dangling\nLocal:     {}\n",
+                        health.links,
+                        if health.links == 1 { "link" } else { "links" },
+                        health.dangling,
+                        if health.local.is_empty() {
+                            "—".into()
+                        } else {
+                            agy::local_summary(&health.local, health.local.len())
+                        }
+                    ));
+                }
+                Err(_) => output.push_str("Farm:      unavailable\nLocal:     —\n"),
+            }
         }
         output.push_str("Plan limits: —\n");
     }
@@ -1438,6 +1752,11 @@ fn report_login(name: &str, outcome: &LoginOutcome) {
             println!(
                 "  (or use a private window), then run: cswitch remove {name} && cswitch login {name} --tool codex"
             );
+        } else if outcome.tool == Tool::Antigravity {
+            println!(
+                "  To use a different Google account, choose it in Antigravity's sign-in flow"
+            );
+            println!("  after removing this profile: cswitch remove {name}");
         }
     }
 
@@ -1445,8 +1764,13 @@ fn report_login(name: &str, outcome: &LoginOutcome) {
 }
 
 fn login_confirmation(name: &str, outcome: &LoginOutcome) -> String {
-    if outcome.tool == Tool::Codex && outcome.email.is_none() {
-        format!("Codex login completed for profile '{name}' (email unavailable).")
+    if outcome.email.is_none() && outcome.tool != Tool::Claude {
+        let label = if outcome.tool == Tool::Codex {
+            "Codex"
+        } else {
+            "Antigravity"
+        };
+        format!("{label} login completed for profile '{name}' (email unavailable).")
     } else {
         format!(
             "Profile '{}' registered (account: {}).",
@@ -1462,7 +1786,9 @@ fn prompt_choice(prompt: &str, valid: &[char]) -> Result<char> {
         io::stdout().flush()?;
 
         let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
+        if io::stdin().read_line(&mut input)? == 0 {
+            anyhow::bail!("No answer on standard input. Nothing was changed.");
+        }
 
         if let Some(c) = input.trim().chars().next() {
             let c = c.to_ascii_lowercase();
@@ -2128,6 +2454,157 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn antigravity_add_and_login_flags_parse() {
+        // Known-bad: --tool agy is accepted by clap but dispatched as Claude.
+        for value in ["antigravity", "agy"] {
+            assert!(matches!(
+                Cli::try_parse_from(["cswitch", "add", "g", "--tool", value])
+                    .unwrap()
+                    .command,
+                Some(Commands::Add {
+                    tool: ToolChoice::Antigravity,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                Cli::try_parse_from(["cswitch", "login", "g", "--tool", value])
+                    .unwrap()
+                    .command,
+                Some(Commands::Login {
+                    tool: ToolChoice::Antigravity,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_info_shows_home_and_farm_health() {
+        // Known-bad: info has only the profile directory and hides the fake HOME's local entries.
+        let temp = TempDir::new().unwrap();
+        let manager = ProfileManager::with_base_dir(temp.path().join(".claude-switch")).unwrap();
+        fs::write(temp.path().join("shared"), b"synthetic").unwrap();
+        let profile_dir = manager.profile_dir("g");
+        fs::create_dir_all(&profile_dir).unwrap();
+        agy::link_farm(temp.path(), &profile_dir).unwrap();
+        fs::write(
+            profile_dir.join(".claude.json"),
+            br#"{"primaryApiKey":"synthetic"}"#,
+        )
+        .unwrap();
+        fs::write(agy::profile_home(&profile_dir).join("local"), b"local").unwrap();
+        let registry = Registry {
+            profiles: [(
+                "g".into(),
+                Profile {
+                    name: "g".into(),
+                    tool: Tool::Antigravity,
+                    email: None,
+                    added: Utc::now(),
+                    last_used: None,
+                },
+            )]
+            .into(),
+        };
+        fs::write(
+            manager.base_dir.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        let output = info_output(&manager, "g", Utc::now()).unwrap();
+        assert!(output.contains("Tool:      antigravity"), "{output}");
+        assert!(output.contains("Email:     —"), "{output}");
+        assert!(output.contains("Auth:      —"), "{output}");
+        assert!(!output.contains("Console (API billing)"), "{output}");
+        assert!(
+            output.contains(&format!(
+                "Home:      {}",
+                agy::profile_home(&profile_dir).display()
+            )),
+            "{output}"
+        );
+        assert!(output.contains("Farm:      1 link, 0 dangling"), "{output}");
+        fs::write(temp.path().join("second-shared"), b"synthetic").unwrap();
+        agy::link_farm(temp.path(), &profile_dir).unwrap();
+        let two_links = info_output(&manager, "g", Utc::now()).unwrap();
+        assert!(
+            two_links.contains("Farm:      2 links, 0 dangling"),
+            "{two_links}"
+        );
+        assert!(output.contains("Local:     local"), "{output}");
+        // Known-bad: reusing remove's ten-entry limit truncates info's Local line.
+        let mut expected_local = vec!["local".to_string()];
+        for n in 1..=11 {
+            let name = format!("local-{n:02}");
+            fs::write(agy::profile_home(&profile_dir).join(&name), b"synthetic").unwrap();
+            expected_local.push(name);
+        }
+        let all_local = info_output(&manager, "g", Utc::now()).unwrap();
+        let local_line = all_local
+            .lines()
+            .find_map(|line| line.strip_prefix("Local:     "))
+            .unwrap();
+        assert_eq!(local_line.split(", ").collect::<Vec<_>>(), expected_local);
+        assert!(!local_line.contains("more"), "{all_local}");
+        assert_eq!(
+            require_billing_class(&manager, "g", true, "rates")
+                .unwrap_err()
+                .to_string(),
+            "g is not a Claude profile"
+        );
+    }
+
+    #[test]
+    fn antigravity_list_row_ignores_claude_limit_cache() {
+        // Known-bad: only Codex skips the Claude list path.
+        let temp = TempDir::new().unwrap();
+        let manager = ProfileManager::with_base_dir(temp.path().join(".claude-switch")).unwrap();
+        let mut registry = Registry::default();
+        registry.profiles.insert(
+            "g".into(),
+            Profile {
+                name: "g".into(),
+                tool: Tool::Antigravity,
+                email: None,
+                added: Utc::now(),
+                last_used: None,
+            },
+        );
+        fs::write(
+            manager.base_dir.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(manager.profile_dir("g")).unwrap();
+        let now = DateTime::parse_from_rfc3339("2030-01-07T13:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let cache = serde_json::json!({
+            "oauthAccount": {"accountUuid":"00000000-0000-4000-8000-000000000001"},
+            "cachedUsageUtilization": {
+                "accountUuid":"00000000-0000-4000-8000-000000000001",
+                "fetchedAtMs":now.timestamp_millis(),
+                "utilization":{"limits":[
+                    {"kind":"session","group":"session","percent":12,"severity":"normal","resets_at":"2030-01-07T15:00:00Z"},
+                    {"kind":"weekly_all","group":"weekly","percent":88,"severity":"normal","resets_at":"2030-01-10T20:00:00Z"}
+                ]}
+            }
+        });
+        fs::write(
+            manager.profile_dir("g").join(".claude.json"),
+            cache.to_string(),
+        )
+        .unwrap();
+        let output = list_output(&manager, now).unwrap();
+        assert!(output.lines().all(|line| line.chars().count() <= 120));
+        let row = output.lines().find(|line| line.starts_with("g ")).unwrap();
+        let cells: Vec<_> = row.split_whitespace().collect();
+        assert_eq!(cells[1], "antigravity");
+        assert_eq!(&cells[3..7], &["—", "—", "—", "—"]);
     }
 
     fn mixed_tool_manager(tmp: &TempDir) -> ProfileManager {
@@ -2824,7 +3301,7 @@ mod billing_cli_tests {
         std::fs::write(usage.join("limits.jsonl"), &history).unwrap();
         std::fs::write(usage.join("billing.json"), b"{bad").unwrap();
         assert!(
-            remove_profile_with_usage(&manager, "p", true, None)
+            remove_profile_with_usage(&manager, "p", true, false, None)
                 .unwrap_err()
                 .to_string()
                 .contains("billing.json")
@@ -2840,7 +3317,7 @@ mod billing_cli_tests {
             r#"{"version":1,"profiles":{"p":{},"q":{}}}"#,
         )
         .unwrap();
-        remove_profile_with_usage(&manager, "p", true, None).unwrap();
+        remove_profile_with_usage(&manager, "p", true, false, None).unwrap();
         assert!(manager.get_profile("p").is_err());
         assert!(manager.get_profile("q").is_ok());
         assert_eq!(

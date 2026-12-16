@@ -1,3 +1,4 @@
+use crate::agy::{self, FarmHealth, TokenState};
 use crate::codex;
 use crate::key::{remove_key, strip_copied_helper};
 use crate::skills_sync::{self, SyncAction, SyncOptions, SyncReport};
@@ -55,6 +56,278 @@ mod stage_b_tests {
         fs::create_dir_all(manager.profile_dir(name)).unwrap();
     }
 
+    #[cfg(unix)]
+    fn interrupted_login_fixture() -> (TempDir, ProfileManager, PathBuf) {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("fake-home");
+        fs::create_dir_all(home.join("project/nested")).unwrap();
+        fs::write(home.join("project/nested/data"), b"real project bytes").unwrap();
+        fs::write(home.join(".profile"), b"real dotfile bytes").unwrap();
+        let manager = ProfileManager::with_base_dir(home.join(".claude-switch")).unwrap();
+        (tmp, manager, home)
+    }
+
+    #[cfg(unix)]
+    fn assert_interrupted_login_home_unchanged(home: &Path) {
+        for (entry, bytes) in [
+            ("project/nested/data", b"real project bytes".as_slice()),
+            (".profile", b"real dotfile bytes".as_slice()),
+        ] {
+            assert_eq!(fs::read(home.join(entry)).unwrap(), bytes);
+        }
+        assert_eq!(fs::read_dir(home).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(home.join("project")).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(home.join("project/nested")).unwrap().count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    fn interrupted_login_stage(
+        manager: &ProfileManager,
+        home: &Path,
+        name: &str,
+        tool: &Tool,
+    ) -> PathBuf {
+        let dir = manager.profile_dir(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join(LOGIN_STAGE_MARKER),
+            format!("{}\n{name}\n", tool.label()),
+        )
+        .unwrap();
+        fs::write(dir.join("old-local"), b"interrupted data").unwrap();
+        if *tool == Tool::Antigravity {
+            agy::link_farm(home, &dir).unwrap();
+            assert_eq!(
+                fs::read_link(dir.join("home/project")).unwrap(),
+                home.join("project")
+            );
+        } else {
+            std::os::unix::fs::symlink(home.join("project"), dir.join("project")).unwrap();
+            std::os::unix::fs::symlink(home.join(".profile"), dir.join("shared-file")).unwrap();
+        }
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_login_retry_and_removal_preserve_real_home() {
+        for tool in [Tool::Antigravity, Tool::Codex] {
+            let (_tmp, manager, home) = interrupted_login_fixture();
+            let former_lock = manager.try_login_stage_lock("retry").unwrap();
+            let retry = interrupted_login_stage(&manager, &home, "retry", &tool);
+            drop(former_lock);
+
+            let outcome = manager
+                .with_login_stage("retry", tool.clone(), |dir| {
+                    assert_eq!(dir, retry);
+                    assert!(!dir.join("old-local").exists());
+                    assert_eq!(
+                        fs::read_to_string(dir.join(LOGIN_STAGE_MARKER)).unwrap(),
+                        format!("{}\nretry\n", tool.label())
+                    );
+                    assert_interrupted_login_home_unchanged(&home);
+                    register(&manager, "retry", tool.clone(), "fixture@example.com");
+                    Ok(LoginOutcome {
+                        email: Some("fixture@example.com".into()),
+                        same_account_as: Vec::new(),
+                        tool: tool.clone(),
+                    })
+                })
+                .unwrap();
+
+            assert_eq!(outcome.tool, tool);
+            assert!(manager.get_profile("retry").is_ok());
+            assert!(!retry.join(LOGIN_STAGE_MARKER).exists());
+            let former_lock = manager.try_login_stage_lock("remove").unwrap();
+            let remove = interrupted_login_stage(&manager, &home, "remove", &tool);
+            drop(former_lock);
+            let registry = fs::read(&manager.registry_path).unwrap();
+            manager.remove_profile("remove").unwrap();
+            assert!(!remove.exists());
+            assert_eq!(fs::read(&manager.registry_path).unwrap(), registry);
+            assert_interrupted_login_home_unchanged(&home);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_login_accepts_empty_unmarked_directories() {
+        for tool in [Tool::Antigravity, Tool::Codex] {
+            let (_tmp, manager, home) = interrupted_login_fixture();
+            fs::create_dir(manager.profile_dir("retry")).unwrap();
+
+            let outcome = manager
+                .with_login_stage("retry", tool.clone(), |dir| {
+                    let entries: Vec<_> = fs::read_dir(dir)?
+                        .map(|entry| entry.unwrap().file_name())
+                        .collect();
+                    assert_eq!(entries, [LOGIN_STAGE_MARKER]);
+                    register(&manager, "retry", tool.clone(), "fixture@example.com");
+                    Ok(LoginOutcome {
+                        email: None,
+                        same_account_as: Vec::new(),
+                        tool: tool.clone(),
+                    })
+                })
+                .unwrap();
+            assert_eq!(outcome.tool, tool);
+
+            let empty = manager.profile_dir("remove");
+            fs::create_dir(&empty).unwrap();
+            let original = fs::read(&manager.registry_path).unwrap();
+            manager.remove_profile("remove").unwrap();
+
+            assert!(!empty.exists());
+            assert_eq!(fs::read(&manager.registry_path).unwrap(), original);
+            assert_interrupted_login_home_unchanged(&home);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_login_preserves_unmarked_hidden_entries_and_symlinks() {
+        for tool in [Tool::Antigravity, Tool::Codex] {
+            let (_tmp, manager, home) = interrupted_login_fixture();
+            let target = home.join("project");
+            for (name, linked) in [("hidden", false), ("linked", true)] {
+                let dir = manager.profile_dir(name);
+                fs::create_dir(&dir).unwrap();
+                let entry = dir.join(".keep");
+                if linked {
+                    std::os::unix::fs::symlink(&target, &entry).unwrap();
+                } else {
+                    fs::write(&entry, b"keep me").unwrap();
+                }
+
+                assert!(
+                    manager
+                        .with_login_stage(name, tool.clone(), |_| panic!("must not launch"))
+                        .is_err()
+                );
+                assert!(manager.remove_profile(name).is_err());
+
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+                if linked {
+                    assert_eq!(fs::read_link(&entry).unwrap(), target);
+                } else {
+                    assert_eq!(fs::read(&entry).unwrap(), b"keep me");
+                }
+                assert_interrupted_login_home_unchanged(&home);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_login_refuses_unmarked_registered_or_locked_directories() {
+        for tool in [Tool::Antigravity, Tool::Codex] {
+            let (_tmp, manager, home) = interrupted_login_fixture();
+            let stage = interrupted_login_stage(&manager, &home, "work", &tool);
+            let marker = stage.join(LOGIN_STAGE_MARKER);
+            let before = fs::read(&marker).unwrap();
+
+            let held = manager.try_login_stage_lock("work").unwrap();
+            let retry =
+                manager.with_login_stage("work", tool.clone(), |_| panic!("must not launch"));
+            assert!(retry.unwrap_err().to_string().contains("still in progress"));
+            let remove = manager.remove_profile("work").unwrap_err();
+            assert!(remove.to_string().contains("still in progress"));
+            assert_eq!(fs::read(&marker).unwrap(), before);
+            assert_eq!(
+                fs::read(stage.join("old-local")).unwrap(),
+                b"interrupted data"
+            );
+            drop(held);
+
+            fs::remove_file(&marker).unwrap();
+            let retry = manager
+                .with_login_stage("work", tool.clone(), |_| panic!("must not launch"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                retry.contains("already exists") && retry.contains("pick a different name"),
+                "{retry}"
+            );
+            assert!(retry.contains(&stage.display().to_string()), "{retry}");
+            let remove = manager.remove_profile("work").unwrap_err().to_string();
+            assert!(
+                remove.contains("not registered") && remove.contains("left alone"),
+                "{remove}"
+            );
+            assert!(remove.contains(&stage.display().to_string()), "{remove}");
+            assert_eq!(
+                fs::read(stage.join("old-local")).unwrap(),
+                b"interrupted data"
+            );
+
+            fs::write(&marker, &before).unwrap();
+            register(&manager, "work", tool.clone(), "fixture@example.com");
+            let retry =
+                manager.with_login_stage("work", tool.clone(), |_| panic!("must not launch"));
+            assert!(
+                retry
+                    .unwrap_err()
+                    .to_string()
+                    .contains("already exists and holds an account")
+            );
+            let remove = manager.remove_interrupted_login("work").unwrap_err();
+            assert!(remove.to_string().contains("now registered"));
+            assert_eq!(fs::read(&marker).unwrap(), before);
+            assert_eq!(
+                fs::read(stage.join("old-local")).unwrap(),
+                b"interrupted data"
+            );
+            assert_interrupted_login_home_unchanged(&home);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_login_refuses_a_marker_for_another_profile_name() {
+        for tool in [Tool::Antigravity, Tool::Codex] {
+            let (_tmp, manager, home) = interrupted_login_fixture();
+            let stage = interrupted_login_stage(&manager, &home, "work", &tool);
+            let marker = stage.join(LOGIN_STAGE_MARKER);
+            let contents = format!("{}\nwrok\n", tool.label());
+            fs::write(&marker, &contents).unwrap();
+
+            let login = manager.with_login_stage("work", tool, |_| panic!("must not launch"));
+            assert!(login.is_err());
+            assert!(manager.remove_profile("work").is_err());
+
+            assert_eq!(fs::read_to_string(marker).unwrap(), contents);
+            assert_eq!(
+                fs::read(stage.join("old-local")).unwrap(),
+                b"interrupted data"
+            );
+            assert_interrupted_login_home_unchanged(&home);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_login_refuses_a_symlinked_profile_or_marker() {
+        let (_tmp, manager, home) = interrupted_login_fixture();
+        let profile = manager.profile_dir("aliased");
+        std::os::unix::fs::symlink(&home, &profile).unwrap();
+        assert!(manager.remove_profile("aliased").is_err());
+        assert_eq!(fs::read_link(&profile).unwrap(), home);
+
+        let dir = manager.profile_dir("owned");
+        fs::create_dir(&dir).unwrap();
+        let outside_marker = home.join(".claude-switch/elsewhere");
+        fs::write(&outside_marker, b"codex\nowned\n").unwrap();
+        let marker = dir.join(LOGIN_STAGE_MARKER);
+        std::os::unix::fs::symlink(&outside_marker, &marker).unwrap();
+        assert!(manager.remove_profile("owned").is_err());
+        assert_eq!(fs::read_link(&marker).unwrap(), outside_marker);
+        assert_eq!(fs::read(outside_marker).unwrap(), b"codex\nowned\n");
+        assert_interrupted_login_home_unchanged(&home);
+    }
+
     #[test]
     fn legacy_registry_defaults_to_claude() {
         // Known-bad: requiring `tool` breaks registries written before Stage B.
@@ -62,6 +335,24 @@ mod stage_b_tests {
         let manager = manager(&tmp);
         fs::write(&manager.registry_path, r#"{"profiles":{"old":{"name":"old","email":"old@example.com","added":"2030-01-01T00:00:00Z","last_used":null}}}"#).unwrap();
         assert_eq!(manager.get_profile("old").unwrap().tool, Tool::Claude);
+    }
+
+    #[test]
+    fn antigravity_profile_home_is_detected_by_path_components() {
+        // Known-bad: no guard, or ignoring the .claude-switch ancestor or final home component.
+        let detect = antigravity_profile_home_name;
+        assert_eq!(
+            detect(Path::new("/tmp/user/.claude-switch/profiles/g/home")),
+            Some("g".into())
+        );
+        assert_eq!(detect(Path::new("/tmp/user")), None);
+        assert_eq!(detect(Path::new("/tmp/home")), None);
+        assert_eq!(detect(Path::new("/tmp/profiles/g/home")), None);
+        assert_eq!(detect(Path::new("/tmp/.claude-switch/other/g/home")), None);
+        assert_eq!(
+            detect(Path::new("/tmp/.claude-switch/profiles/g/other")),
+            None
+        );
     }
 
     #[test]
@@ -102,7 +393,7 @@ mod stage_b_tests {
     #[test]
     fn unknown_tool_value_survives_unrelated_save_without_aliases() {
         // Known-bad: serde(other) rewrites an unknown tool as "unknown" on the next save.
-        for raw_tool in ["martian", "antigravity"] {
+        for raw_tool in ["martian", "venusian"] {
             let tmp = TempDir::new().unwrap();
             let manager = manager(&tmp);
             let registry = format!(
@@ -317,6 +608,14 @@ mod stage_b_tests {
                 .message("work"),
             "Codex login did not complete for profile 'work'. Nothing was registered."
         );
+        for auth_exists in [false, true] {
+            assert_eq!(
+                codex_login_verdict(false, false, auth_exists, None)
+                    .unwrap_err()
+                    .message("work"),
+                "Codex login did not complete for profile 'work'. Nothing was registered."
+            );
+        }
     }
 
     #[test]
@@ -490,6 +789,65 @@ mod stage_b_tests {
         assert!(!manager.profile_dir("o").join("skills").exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn agy_prepare_launch_relinks_and_updates_last_used() {
+        // Known-bad: prepare_launch stops calling link_farm.
+        let tmp = TempDir::new().unwrap();
+        let manager = ProfileManager::with_base_dir(tmp.path().join(".claude-switch")).unwrap();
+        register(&manager, "g", Tool::Antigravity, "g@example.com");
+        fs::write(tmp.path().join("gone"), b"old").unwrap();
+        agy::link_farm(tmp.path(), &manager.profile_dir("g")).unwrap();
+        fs::remove_file(tmp.path().join("gone")).unwrap();
+        fs::write(tmp.path().join("new"), b"new").unwrap();
+
+        let prepared = manager.prepare_launch("g").unwrap();
+        assert_eq!(prepared.spec.program, "agy");
+        assert_eq!(prepared.spec.env_key, "HOME");
+        assert_eq!(
+            prepared.spec.env_value,
+            manager.profile_dir("g").join("home")
+        );
+        assert_eq!(
+            fs::read_link(prepared.spec.env_value.join("new")).unwrap(),
+            tmp.path().join("new")
+        );
+        assert!(fs::symlink_metadata(prepared.spec.env_value.join("gone")).is_err());
+        assert!(manager.get_profile("g").unwrap().last_used.is_some());
+    }
+
+    #[test]
+    fn agy_activity_uses_each_nested_marker_and_ignores_cache() {
+        // Known-bad: no Antigravity activity branch, Codex markers, or a missing agy marker.
+        for marker in ["log", "conversations", "brain"] {
+            let tmp = TempDir::new().unwrap();
+            let manager = manager(&tmp);
+            register(&manager, "g", Tool::Antigravity, "g@example.com");
+            let cli = manager
+                .profile_dir("g")
+                .join("home/.gemini/antigravity-cli");
+            let root = cli.join(marker);
+            let nested = root.join("year/month");
+            fs::create_dir_all(&nested).unwrap();
+            let entry = nested.join("entry");
+            fs::write(&entry, b"old").unwrap();
+            let old = SystemTime::now() - std::time::Duration::from_secs(3600);
+            for path in [&cli, &root, &root.join("year"), &nested, &entry] {
+                fs::File::open(path).unwrap().set_modified(old).unwrap();
+            }
+            let cache = cli.join("cache");
+            fs::create_dir_all(&cache).unwrap();
+            fs::write(cache.join("fresh"), b"ignored").unwrap();
+            assert_eq!(
+                manager.maybe_in_use("g"),
+                None,
+                "{marker} cache must not count"
+            );
+            fs::write(&entry, b"fresh marker").unwrap();
+            assert!(manager.maybe_in_use("g").is_some(), "{marker} must count");
+        }
+    }
+
     #[test]
     fn codex_nested_session_rewrite_counts_as_recent_activity() {
         // Known-bad: checking only the sessions/ directory misses a rewrite several levels below it.
@@ -542,6 +900,7 @@ pub enum Tool {
     #[default]
     Claude,
     Codex,
+    Antigravity,
     Unknown(String),
 }
 
@@ -550,6 +909,7 @@ impl Tool {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
             Self::Unknown(_) => "unknown tool",
         }
     }
@@ -558,6 +918,7 @@ impl Tool {
         match self {
             Self::Claude => Some("claude"),
             Self::Codex => Some("codex"),
+            Self::Antigravity => Some("agy"),
             Self::Unknown(_) => None,
         }
     }
@@ -568,6 +929,7 @@ impl Serialize for Tool {
         let value = match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
             Self::Unknown(value) => value,
         };
         serializer.serialize_str(value)
@@ -580,6 +942,7 @@ impl<'de> Deserialize<'de> for Tool {
         Ok(match value.as_str() {
             "claude" => Self::Claude,
             "codex" => Self::Codex,
+            "antigravity" => Self::Antigravity,
             _ => Self::Unknown(value),
         })
     }
@@ -660,6 +1023,8 @@ impl LoginOutcome {
     }
 }
 
+const LOGIN_STAGE_MARKER: &str = ".cswitch-login-stage";
+
 // ── ProfileManager ────────────────────────────────────────────────────────────
 
 pub struct ProfileManager {
@@ -685,15 +1050,16 @@ pub struct LaunchSpec {
 }
 
 pub fn launch_spec(tool: Tool, profile_dir: PathBuf) -> Result<LaunchSpec> {
-    let (program, env_key) = match tool {
-        Tool::Claude => ("claude", "CLAUDE_CONFIG_DIR"),
-        Tool::Codex => ("codex", "CODEX_HOME"),
+    let (program, env_key, env_value) = match tool {
+        Tool::Claude => ("claude", "CLAUDE_CONFIG_DIR", profile_dir),
+        Tool::Codex => ("codex", "CODEX_HOME", profile_dir),
+        Tool::Antigravity => (agy::AGY_PROGRAM, "HOME", agy::profile_home(&profile_dir)),
         Tool::Unknown(_) => bail!("Profile has an unknown tool; cannot use or log in."),
     };
     Ok(LaunchSpec {
         program,
         env_key,
-        env_value: profile_dir,
+        env_value,
     })
 }
 
@@ -704,9 +1070,34 @@ fn codex_source_home(home: &Path, configured: Option<&std::ffi::OsStr>) -> PathB
         .unwrap_or_else(|| home.join(".codex"))
 }
 
+/// Detect a HOME supplied by an Antigravity profile launch.
+pub fn antigravity_profile_home_name(home: &Path) -> Option<String> {
+    use std::ffi::OsStr;
+    let parts: Vec<_> = home.components().collect();
+    let [prefix @ .., profiles, name, last] = parts.as_slice() else {
+        return None;
+    };
+    if profiles.as_os_str() != OsStr::new("profiles") || last.as_os_str() != OsStr::new("home") {
+        return None;
+    }
+    if !prefix
+        .iter()
+        .any(|part| part.as_os_str() == OsStr::new(".claude-switch"))
+    {
+        return None;
+    }
+    let name = name.as_os_str().to_str()?;
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 impl ProfileManager {
     pub fn new() -> Result<Self> {
         let home = dirs::home_dir().context("Cannot determine home directory")?;
+        if let Some(name) = antigravity_profile_home_name(&home) {
+            bail!(
+                "cswitch is running inside the Antigravity profile '{name}'. Run it from a normal shell."
+            );
+        }
         let mut manager = Self::with_base_dir(home.join(".claude-switch"))?;
         let configured = std::env::var_os("CODEX_HOME");
         manager.codex_home = codex_source_home(&home, configured.as_deref());
@@ -910,10 +1301,9 @@ impl ProfileManager {
     pub fn remove_profile(&self, name: &str) -> Result<()> {
         validate_profile_component(name)?;
         let mut registry = self.load_registry()?;
-        let profile = registry
-            .profiles
-            .get(name)
-            .context(format!("Profile '{name}' not found."))?;
+        let Some(profile) = registry.profiles.get(name) else {
+            return self.remove_interrupted_login(name);
+        };
         if profile.tool == Tool::Claude {
             remove_key(&self.base_dir, name)?;
         }
@@ -952,6 +1342,13 @@ impl ProfileManager {
 
     pub fn profile_dir(&self, name: &str) -> PathBuf {
         self.profiles_dir.join(name)
+    }
+
+    pub fn agy_farm_health(&self, name: &str) -> Result<FarmHealth> {
+        if self.get_profile(name)?.tool != Tool::Antigravity {
+            bail!("Profile is not an Antigravity profile.");
+        }
+        agy::farm_health(&agy::profile_home(&self.profile_dir(name)))
     }
 
     fn require_profile_dir(&self, name: &str) -> Result<PathBuf> {
@@ -1000,15 +1397,17 @@ impl ProfileManager {
         let markers = match tool {
             Tool::Claude => SESSION_ACTIVITY_MARKERS,
             Tool::Codex => CODEX_ACTIVITY_MARKERS,
+            Tool::Antigravity if agy::activity_root_is_local(&dir) => agy::AGY_ACTIVITY_MARKERS,
+            Tool::Antigravity => return None,
             Tool::Unknown(_) => return None,
         };
         markers
             .iter()
             .filter_map(|marker| {
-                if tool == Tool::Codex {
-                    newest_write_tree(&dir.join(marker))
-                } else {
+                if tool == Tool::Claude {
                     newest_write(&dir.join(marker))
+                } else {
+                    newest_write_tree(&dir.join(marker))
                 }
             })
             // A timestamp ahead of the clock means skew, not staleness. Round it
@@ -1081,6 +1480,17 @@ impl ProfileManager {
             );
         }
         let mut warnings = Vec::new();
+        if profile.tool == Tool::Antigravity {
+            agy::ensure_supported(cfg!(unix))?;
+            let real_home = self
+                .base_dir
+                .parent()
+                .context("Profile base has no parent")?;
+            let report = agy::link_farm(real_home, &profile_dir)?;
+            if let Some(warning) = agy::link_farm_warning(&report) {
+                warnings.push(warning.to_string());
+            }
+        }
         if profile.tool == Tool::Claude {
             match self.sync_skills(
                 name,
@@ -1321,21 +1731,153 @@ impl ProfileManager {
         codex::identity_from_auth(&bytes)
     }
 
-    pub fn login_codex_profile(&self, name: &str) -> Result<LoginOutcome> {
+    // Keep the lock outside the staged directory so it remains held across
+    // removal and recreation of the profile path.
+    fn try_login_stage_lock(&self, name: &str) -> Result<fs::File> {
+        let locks = self.base_dir.join("login-locks");
+        match fs::create_dir(&locks) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        let metadata = fs::symlink_metadata(&locks)?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            bail!("Login locks path is not a regular directory.");
+        }
+        let path = locks.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+                bail!("Login lock is not a regular file.");
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        match lock.try_lock() {
+            Ok(()) => Ok(lock),
+            Err(fs::TryLockError::WouldBlock) => {
+                bail!("A login for profile '{name}' is still in progress.")
+            }
+            Err(error) => Err(anyhow::anyhow!(error)),
+        }
+    }
+
+    fn clear_login_stage(&self, name: &str, profile_dir: &Path) -> Result<bool> {
+        let metadata = fs::symlink_metadata(profile_dir)
+            .with_context(|| format!("Profile '{name}' not found."))?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            bail!("Profile '{name}' path is not a regular directory.");
+        }
+        let marker = profile_dir.join(LOGIN_STAGE_MARKER);
+        let codex_marker = format!("codex\n{name}\n");
+        let agy_marker = format!("antigravity\n{name}\n");
+        let marked = match fs::symlink_metadata(&marker) {
+            Ok(meta)
+                if meta.is_file()
+                    && !meta.file_type().is_symlink()
+                    && [codex_marker.len() as u64, agy_marker.len() as u64]
+                        .contains(&meta.len()) =>
+            {
+                let contents = fs::read(&marker)?;
+                contents == codex_marker.as_bytes() || contents == agy_marker.as_bytes()
+            }
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if !marked {
+            if fs::read_dir(profile_dir)?.next().is_none() {
+                fs::remove_dir(profile_dir)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        // Removing the owned directory unlinks farm symlinks without following them.
+        fs::remove_dir_all(profile_dir)
+            .with_context(|| format!("Could not clear interrupted login for '{name}'"))?;
+        Ok(true)
+    }
+
+    pub(crate) fn remove_interrupted_login(&self, name: &str) -> Result<()> {
+        if !valid_profile_name(name) {
+            bail!("Profile '{name}' not found.");
+        }
+        let profile_dir = self.profile_dir(name);
+        match fs::symlink_metadata(&profile_dir) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                bail!("Profile '{name}' not found.")
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let _lock = self.try_login_stage_lock(name)?;
+        if self.load_registry()?.profiles.contains_key(name) {
+            bail!("Profile '{name}' is now registered. Retry removal.");
+        }
+        if !self.clear_login_stage(name, &profile_dir)? {
+            bail!(
+                "Profile '{name}' is not registered. {} has no cswitch login marker and was left alone. Delete the directory yourself if you no longer need it.",
+                profile_dir.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn with_login_stage<F>(&self, name: &str, tool: Tool, login: F) -> Result<LoginOutcome>
+    where
+        F: FnOnce(&Path) -> Result<LoginOutcome>,
+    {
         if !valid_profile_name(name) {
             bail!("Invalid profile name.");
         }
-        self.ensure_target_tool(name, Tool::Codex)?;
-        let profile_dir = self.profile_dir(name);
-        let we_created_dir = !profile_dir.exists();
-        if !we_created_dir && profile_dir.read_dir()?.next().is_some() {
+        let _lock = self.try_login_stage_lock(name)?;
+        self.ensure_target_tool(name, tool.clone())?;
+        if self.load_registry()?.profiles.contains_key(name) {
             bail!(
                 "Profile '{name}' already exists and holds an account. Delete it first or pick a different name."
             );
         }
-        fs::create_dir_all(&profile_dir)?;
-        let result = (|| -> Result<LoginOutcome> {
-            self.seed_codex_profile_dir(&profile_dir)?;
+        let profile_dir = self.profile_dir(name);
+        match fs::symlink_metadata(&profile_dir) {
+            Ok(_) => {
+                if !self.clear_login_stage(name, &profile_dir)? {
+                    bail!(
+                        "Profile '{name}' already exists at {} and has no cswitch login marker. Delete the directory yourself if you no longer need it, or pick a different name.",
+                        profile_dir.display()
+                    );
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        fs::create_dir(&profile_dir)?;
+        let marker = profile_dir.join(LOGIN_STAGE_MARKER);
+        let result = (|| {
+            let mut record = fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(&marker)?;
+            record.write_all(format!("{}\n{name}\n", tool.label()).as_bytes())?;
+            drop(record);
+            login(&profile_dir)
+        })();
+        if result.is_ok() {
+            let _ = fs::remove_file(marker);
+        } else {
+            abort_login(&profile_dir, true);
+        }
+        result
+    }
+
+    pub fn login_codex_profile(&self, name: &str) -> Result<LoginOutcome> {
+        self.with_login_stage(name, Tool::Codex, |profile_dir| {
+            self.seed_codex_profile_dir(profile_dir)?;
             let copied: Vec<&str> = CODEX_SEED_ALLOWLIST
                 .iter()
                 .copied()
@@ -1345,14 +1887,14 @@ impl ProfileManager {
             println!("Opening your browser — sign in to ChatGPT for profile '{name}'.");
             let logged_in = std::process::Command::new("codex")
                 .arg("login")
-                .env("CODEX_HOME", &profile_dir)
+                .env("CODEX_HOME", profile_dir)
                 .status()
                 .context("Failed to launch codex. Is it installed and in your PATH?")?
                 .success();
             let status = if logged_in {
                 std::process::Command::new("codex")
                     .args(["login", "status"])
-                    .env("CODEX_HOME", &profile_dir)
+                    .env("CODEX_HOME", profile_dir)
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .status()
@@ -1387,11 +1929,74 @@ impl ProfileManager {
                 same_account_as,
                 tool: Tool::Codex,
             })
-        })();
-        if result.is_err() {
-            abort_login(&profile_dir, we_created_dir);
-        }
-        result
+        })
+    }
+
+    pub fn login_agy_profile(&self, name: &str) -> Result<LoginOutcome> {
+        agy::ensure_supported(cfg!(unix))?;
+        self.with_login_stage(name, Tool::Antigravity, |profile_dir| {
+            let real_home = self
+                .base_dir
+                .parent()
+                .context("Profile base has no parent")?;
+            agy::link_farm(real_home, profile_dir)?;
+            let home = agy::profile_home(profile_dir);
+            agy::seed_gemini(real_home, &home)?;
+            let copied: Vec<&str> = agy::AGY_SEED_ALLOWLIST
+                .iter()
+                .copied()
+                .filter(|relative| {
+                    fs::symlink_metadata(home.join(".gemini").join(relative)).is_ok()
+                })
+                .collect();
+            if copied.is_empty() {
+                println!("Antigravity seed from ~/.gemini: nothing to copy.");
+            } else {
+                println!(
+                    "Antigravity seed from ~/.gemini: copied {}.",
+                    copied.join(", ")
+                );
+            }
+            println!("Sign in to Antigravity for profile '{name}', then exit agy.");
+            std::process::Command::new(agy::AGY_PROGRAM)
+                .env("HOME", &home)
+                .status()
+                .context("Failed to launch agy. Is it installed and in your PATH?")?;
+            let token = agy::token_state(&home);
+            let models_ok = if token == TokenState::NonEmpty {
+                std::process::Command::new(agy::AGY_PROGRAM)
+                    .args(agy::AGY_AUTH_CHECK_ARGS)
+                    .env("HOME", &home)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .context("Could not check Antigravity login status")?
+                    .success()
+            } else {
+                false
+            };
+            agy_login_verdict(token, models_ok)
+                .map_err(|reason| anyhow::anyhow!(reason.message()))?;
+            let email = fs::read(home.join(agy::AGY_TOKEN_RELATIVE))
+                .ok()
+                .and_then(|bytes| agy::identity_from_token(&bytes));
+            let same_account_as = match email.as_deref() {
+                Some(email) => self.profiles_with_email(email, Tool::Antigravity)?,
+                None => Vec::new(),
+            };
+            self.upsert_profile(Profile {
+                name: name.to_string(),
+                tool: Tool::Antigravity,
+                email: email.clone(),
+                added: Utc::now(),
+                last_used: Some(Utc::now()),
+            })?;
+            Ok(LoginOutcome {
+                email,
+                same_account_as,
+                tool: Tool::Antigravity,
+            })
+        })
     }
 
     fn seed_codex_profile_dir(&self, profile_dir: &Path) -> Result<bool> {
@@ -1684,6 +2289,40 @@ fn codex_login_verdict(
     Ok(auth.and_then(codex::identity_from_auth))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgyLoginRefusal {
+    MissingToken,
+    EmptyToken,
+    ModelsFailed,
+}
+
+impl AgyLoginRefusal {
+    fn message(self) -> &'static str {
+        match self {
+            Self::MissingToken => {
+                "Antigravity did not leave a login token. Nothing was registered."
+            }
+            Self::EmptyToken => "Antigravity left an empty login token. Nothing was registered.",
+            Self::ModelsFailed => "Antigravity models check failed. Nothing was registered.",
+        }
+    }
+}
+
+fn agy_login_verdict(
+    token: TokenState,
+    models_ok: bool,
+) -> std::result::Result<(), AgyLoginRefusal> {
+    match token {
+        TokenState::Missing => return Err(AgyLoginRefusal::MissingToken),
+        TokenState::Empty => return Err(AgyLoginRefusal::EmptyToken),
+        TokenState::NonEmpty => {}
+    }
+    if !models_ok {
+        return Err(AgyLoginRefusal::ModelsFailed);
+    }
+    Ok(())
+}
+
 const CODEX_SEED_ALLOWLIST: &[&str] = &["config.toml", "AGENTS.md", "agents", "rules", "skills"];
 
 fn codex_seed_message(source: &str, copied: &[&str]) -> String {
@@ -1865,13 +2504,16 @@ pub const SESSION_ACTIVE_WINDOW_SECS: u64 = 30 * 60;
 /// session rewriting an existing session file in place would look idle if the
 /// directory alone were consulted.
 fn newest_write(path: &Path) -> Option<SystemTime> {
-    let meta = fs::metadata(path).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
     let mut newest = meta.modified().ok();
     if meta.is_dir()
         && let Ok(entries) = fs::read_dir(path)
     {
         for entry in entries.flatten() {
-            if let Ok(t) = entry.metadata().and_then(|m| m.modified()) {
+            if let Ok(t) = entry.path().symlink_metadata().and_then(|m| m.modified()) {
                 newest = Some(newest.map_or(t, |n| n.max(t)));
             }
         }
@@ -1978,7 +2620,7 @@ pub(crate) fn copy_dir_all_filtered(src: &Path, dst: &Path, skip_top_level: &[&s
 /// resolves against the *link's own* directory, and a profile lives somewhere
 /// else entirely — copied as-is it would silently point at nothing. So a
 /// relative target is resolved to an absolute one first.
-fn copy_symlink(link: &Path, dest: &Path) -> Result<()> {
+pub(crate) fn copy_symlink(link: &Path, dest: &Path) -> Result<()> {
     let raw = fs::read_link(link)?;
     let target = if raw.is_absolute() {
         raw
@@ -3934,5 +4576,199 @@ esac
         );
         assert!(mgr.profile_dir("remove").join("settings.json").exists());
         assert!(mgr.profile_dir("refresh").join("settings.json").exists());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod stage_c_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    fn manager(temp: &TempDir) -> ProfileManager {
+        ProfileManager::with_base_dir(temp.path().join(".claude-switch")).unwrap()
+    }
+
+    fn register(manager: &ProfileManager, name: &str) {
+        let mut registry = manager.load_registry().unwrap();
+        registry.profiles.insert(
+            name.into(),
+            Profile {
+                name: name.into(),
+                tool: Tool::Antigravity,
+                email: None,
+                added: Utc::now(),
+                last_used: None,
+            },
+        );
+        manager.save_registry(&registry).unwrap();
+    }
+
+    #[test]
+    fn antigravity_registry_roundtrip_and_alias() {
+        // Known-bad: antigravity remains Unknown and loses its agy- alias on save.
+        let temp = TempDir::new().unwrap();
+        let manager = manager(&temp);
+        let raw = r#"{"profiles":{"g":{"name":"g","tool":"antigravity","email":"g@example.com","added":"2030-01-01T00:00:00Z","last_used":null}}}"#;
+        fs::write(&manager.registry_path, raw).unwrap();
+        assert_eq!(manager.get_profile("g").unwrap().tool, Tool::Antigravity);
+        manager
+            .save_registry(&manager.load_registry().unwrap())
+            .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manager.registry_path).unwrap()).unwrap();
+        assert_eq!(saved["profiles"]["g"]["tool"], "antigravity");
+        let shell = manager
+            .generate_shell_aliases(&manager.list_profiles().unwrap())
+            .unwrap();
+        let powershell = manager
+            .generate_powershell_aliases(&manager.list_profiles().unwrap())
+            .unwrap();
+        assert!(shell.contains("agy-g="), "{shell}");
+        assert!(powershell.contains("function agy-g"), "{powershell}");
+    }
+
+    #[test]
+    fn agy_launch_spec_sets_only_fake_home() {
+        // Known-bad: a Codex-or-else-Claude branch launches agy with CLAUDE_CONFIG_DIR.
+        let dir = PathBuf::from("/synthetic/profile");
+        assert_eq!(
+            launch_spec(Tool::Antigravity, dir.clone()).unwrap(),
+            LaunchSpec {
+                program: agy::AGY_PROGRAM,
+                env_key: "HOME",
+                env_value: dir.join("home"),
+            }
+        );
+    }
+
+    #[test]
+    fn agy_missing_token_refuses_registration() {
+        // Known-bad: trusting sign-in's exit code alone registers a profile with no token.
+        assert_eq!(
+            agy_login_verdict(TokenState::Missing, false)
+                .unwrap_err()
+                .message(),
+            "Antigravity did not leave a login token. Nothing was registered."
+        );
+    }
+
+    #[test]
+    fn agy_empty_token_refuses_registration() {
+        // Known-bad: mere presence of an empty token passes login verification.
+        assert_eq!(
+            agy_login_verdict(TokenState::Empty, false)
+                .unwrap_err()
+                .message(),
+            "Antigravity left an empty login token. Nothing was registered."
+        );
+    }
+
+    #[test]
+    fn agy_models_failure_refuses_registration() {
+        // Known-bad: a populated token is trusted even when agy models rejects it.
+        assert_eq!(
+            agy_login_verdict(TokenState::NonEmpty, false)
+                .unwrap_err()
+                .message(),
+            "Antigravity models check failed. Nothing was registered."
+        );
+    }
+
+    #[test]
+    fn agy_login_verdict_accepts_wired_success() {
+        // Known-bad: valid sign-in, token and models check still refuse registration.
+        assert_eq!(agy_login_verdict(TokenState::NonEmpty, true), Ok(()));
+    }
+
+    #[test]
+    fn agy_activity_walk_does_not_follow_farm_link() {
+        // Known-bad: metadata() follows a linked activity directory and reports outside writes.
+        let temp = TempDir::new().unwrap();
+        let manager = manager(&temp);
+        let profile = manager.profile_dir("g");
+        let cli = profile.join("home/.gemini/antigravity-cli");
+        fs::create_dir_all(&cli).unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("fresh"), b"new write").unwrap();
+        symlink(&outside, cli.join("log")).unwrap();
+        register(&manager, "g");
+        assert_eq!(newest_write_tree(&cli.join("log")), None);
+        assert_eq!(manager.maybe_in_use("g"), None);
+        assert_eq!(fs::read(outside.join("fresh")).unwrap(), b"new write");
+    }
+
+    #[test]
+    fn agy_activity_refuses_linked_home_ancestor() {
+        // Known-bad: checking only the activity leaf walks through a linked HOME ancestor.
+        let temp = TempDir::new().unwrap();
+        let manager = manager(&temp);
+        let profile = manager.profile_dir("g");
+        fs::create_dir_all(&profile).unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(outside.join(".gemini/antigravity-cli/log")).unwrap();
+        fs::write(
+            outside.join(".gemini/antigravity-cli/log/fresh"),
+            b"outside",
+        )
+        .unwrap();
+        symlink(&outside, profile.join("home")).unwrap();
+        register(&manager, "g");
+        assert_eq!(manager.maybe_in_use("g"), None);
+        assert!(manager.agy_farm_health("g").is_err());
+        assert_eq!(
+            fs::read(outside.join(".gemini/antigravity-cli/log/fresh")).unwrap(),
+            b"outside"
+        );
+    }
+
+    #[test]
+    fn agy_claude_only_guards_refuse_valid_claude_fixtures() {
+        // Known-bad: a Codex-only guard lets an agy profile use Claude key or skills paths.
+        let temp = TempDir::new().unwrap();
+        let manager = manager(&temp);
+        let profile = manager.profile_dir("g");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
+        fs::write(
+            profile.join(".claude.json"),
+            br#"{"primaryApiKey":"synthetic"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(temp.path().join(".claude/skills")).unwrap();
+        fs::write(temp.path().join(".claude/skills/entry"), b"warm skill").unwrap();
+        register(&manager, "g");
+        assert_eq!(
+            crate::key::precheck_set_key(&manager, "g", false, false)
+                .unwrap_err()
+                .to_string(),
+            "API keys are Claude-only."
+        );
+        assert_eq!(
+            crate::key::clear_key(&manager, "g", Utc::now())
+                .err()
+                .unwrap()
+                .to_string(),
+            "API keys are Claude-only."
+        );
+        assert_eq!(
+            manager
+                .sync_skills(
+                    "g",
+                    &SyncOptions {
+                        dry_run: false,
+                        adopt: Vec::new(),
+                    }
+                )
+                .unwrap_err()
+                .to_string(),
+            "Skills sync is Claude-only."
+        );
+        assert!(!profile.join("skills").exists());
+        assert_eq!(
+            fs::read(profile.join("settings.json")).unwrap(),
+            br#"{"theme":"dark"}"#
+        );
     }
 }

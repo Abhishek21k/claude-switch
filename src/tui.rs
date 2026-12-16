@@ -76,6 +76,9 @@ enum PendingAction {
     CodexLogin {
         name: String,
     },
+    AgyLogin {
+        name: String,
+    },
 }
 
 // ── App ───────────────────────────────────────────────────────────────────────
@@ -103,6 +106,9 @@ pub struct App {
     /// opens, because profiles run concurrently and the one being overwritten
     /// may be open in another terminal.
     selected_in_use: Option<u64>,
+    /// Top-level files that exist only in an Antigravity profile HOME.
+    /// Captured when the delete dialog opens.
+    selected_local_entries: Result<Vec<String>, String>,
     /// Whether the selected profile holds conversation content that a refresh
     /// would destroy. Resolved alongside `selected_in_use`, for the same
     /// reason: the confirmation should name every consequence, not just the
@@ -282,6 +288,7 @@ impl App {
             claude_dir_found,
             current_account: None,
             selected_in_use: None,
+            selected_local_entries: Ok(Vec::new()),
             selected_has_history: false,
             selected_has_key: false,
             pending: None,
@@ -667,6 +674,10 @@ impl App {
                 let result = self.manager.login_codex_profile(&name);
                 (name, result, None)
             }
+            PendingAction::AgyLogin { name } => {
+                let result = self.manager.login_agy_profile(&name);
+                (name, result, None)
+            }
         };
         let (select, message) = match result {
             Ok(result) => {
@@ -844,6 +855,18 @@ impl App {
             KeyCode::Char('d') | KeyCode::Delete => {
                 if self.selected_profile().is_some() {
                     self.selected_in_use = self.selected_session_age();
+                    self.selected_local_entries = self
+                        .selected_profile()
+                        .filter(|profile| profile.tool == Tool::Antigravity)
+                        .map_or_else(
+                            || Ok(Vec::new()),
+                            |profile| {
+                                self.manager
+                                    .agy_farm_health(&profile.name)
+                                    .map(|health| health.local)
+                                    .map_err(|error| error.to_string())
+                            },
+                        );
                     self.mode = Mode::ConfirmDelete;
                 }
             }
@@ -1117,6 +1140,9 @@ impl App {
     fn handle_confirm_delete(&mut self, code: KeyCode) -> Result<()> {
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
+                if self.selected_local_entries.is_err() {
+                    return Ok(());
+                }
                 if let Some(p) = self.selected_profile() {
                     let name = p.name.clone();
                     match self.manager.remove_profile(&name) {
@@ -1207,6 +1233,9 @@ impl App {
             }
             KeyCode::Char('o') | KeyCode::Char('O') => {
                 self.pending = Some(PendingAction::CodexLogin { name });
+            }
+            KeyCode::Char('g') | KeyCode::Char('G') => {
+                self.pending = Some(PendingAction::AgyLogin { name });
             }
             // Esc steps back to the name, not out of the flow — a typo in the
             // name should not cost the whole interaction.
@@ -1712,7 +1741,7 @@ impl App {
             Line::from(vec![
                 Span::styled("  Email        ", Style::default().fg(DIM)),
                 Span::styled(
-                    profile.email.clone().unwrap_or("unknown".into()),
+                    profile.email.clone().unwrap_or("—".into()),
                     Style::default().fg(TEXT),
                 ),
             ]),
@@ -1824,6 +1853,14 @@ impl App {
                     Style::default().fg(MUTED),
                 ),
             ]),
+        ]);
+        if profile.tool == Tool::Antigravity {
+            lines.push(Line::from(format!(
+                "  Home         {}",
+                crate::agy::profile_home(&profile_dir).display()
+            )));
+        }
+        lines.extend([
             Line::from(""),
             Line::from(Span::styled(
                 "  ─────────────────────────────────────────",
@@ -1832,37 +1869,7 @@ impl App {
             Line::from(""),
             Line::from(Span::styled("  Launch command", Style::default().fg(DIM))),
             Line::from(Span::styled(
-                if cfg!(target_os = "windows") {
-                    format!(
-                        "  $env:{}='{}'; {}",
-                        if profile.tool == Tool::Codex {
-                            "CODEX_HOME"
-                        } else {
-                            "CLAUDE_CONFIG_DIR"
-                        },
-                        profile_dir.display(),
-                        if profile.tool == Tool::Codex {
-                            "codex"
-                        } else {
-                            "claude"
-                        }
-                    )
-                } else {
-                    format!(
-                        "  {}='{}' {}",
-                        if profile.tool == Tool::Codex {
-                            "CODEX_HOME"
-                        } else {
-                            "CLAUDE_CONFIG_DIR"
-                        },
-                        profile_dir.display(),
-                        if profile.tool == Tool::Codex {
-                            "codex"
-                        } else {
-                            "claude"
-                        }
-                    )
-                },
+                launch_command_line(profile.tool.clone(), profile_dir),
                 Style::default().fg(Color::Rgb(140, 200, 140)),
             )),
         ]);
@@ -1929,7 +1936,7 @@ impl App {
             ("↑/↓  j/k", "Navigate profiles"),
             ("Enter", "Launch selected profile's tool"),
             ("/", "Search profiles by name or email"),
-            ("a", "Add account — choose Claude or Codex login"),
+            ("a", "Add account — choose Claude, Codex or Antigravity"),
             ("l", "Login — straight to a different account"),
             ("p", "Set API key for selected profile"),
             ("P", "Clear API key after confirmation"),
@@ -1976,6 +1983,10 @@ impl App {
             .selected_profile()
             .map(|p| p.name.as_str())
             .unwrap_or("?");
+        let popup_width = f.area().width * 80 / 100;
+        let profile_name_width = (popup_width as usize)
+            .saturating_sub(2 + "  Delete profile ".len() + "? This cannot be undone.".len());
+        let name = ellipsize_dialog_name(name, profile_name_width);
 
         let block = Block::default()
             .title(Line::from(Span::styled(
@@ -1991,36 +2002,95 @@ impl App {
             Line::from(""),
             Line::from(vec![
                 Span::styled("  Delete profile ", Style::default().fg(TEXT)),
-                Span::styled(name.to_string(), Style::default().fg(DANGER).bold()),
+                Span::styled(name, Style::default().fg(DANGER).bold()),
                 Span::styled("? This cannot be undone.", Style::default().fg(TEXT)),
             ]),
             Line::from(""),
         ];
 
         if let Some(secs) = self.selected_in_use {
+            let tool = self
+                .selected_profile()
+                .map(|profile| profile.tool.label())
+                .unwrap_or("unknown tool");
+            let article = if tool == "antigravity" { "an" } else { "a" };
             lines.push(Line::from(Span::styled(
-                format!(
-                    "  In use? Written {} by a Claude session.",
-                    describe_age(secs)
-                ),
+                format!("  In use? Written {}", describe_age(secs)),
                 Style::default().fg(DANGER).bold(),
             )));
             lines.push(Line::from(Span::styled(
-                "  Deleting pulls the config out from under that terminal.",
+                format!("  by {article} {tool} session."),
+                Style::default().fg(DANGER).bold(),
+            )));
+            lines.push(Line::from(Span::styled(
+                "  Deleting pulls the config out from under",
+                Style::default().fg(DANGER),
+            )));
+            lines.push(Line::from(Span::styled(
+                "  that terminal.",
                 Style::default().fg(DANGER),
             )));
             lines.push(Line::from(""));
         }
 
-        lines.push(Line::from(vec![
-            Span::styled("  ", Style::default()),
-            Span::styled("y", Style::default().fg(DANGER).bold()),
-            Span::styled(" confirm   ", Style::default().fg(DIM)),
-            Span::styled("any other key", Style::default().fg(ACCENT).bold()),
-            Span::styled(" cancel", Style::default().fg(DIM)),
-        ]));
+        if let Err(error) = &self.selected_local_entries {
+            lines.push(Line::from(Span::styled(
+                "  HOME could not be checked.",
+                Style::default().fg(DANGER).bold(),
+            )));
+            let error = crate::agy::sanitize_local_name(error);
+            let detail = ellipsize_dialog_name(&error, popup_width.saturating_sub(6) as usize);
+            lines.push(Line::from(format!("  {detail}")));
+            lines.push(Line::from("  Use --force in the CLI to remove it."));
+            lines.push(Line::from(""));
+        } else if let Ok(entries) = &self.selected_local_entries
+            && !entries.is_empty()
+        {
+            lines.push(Line::from(Span::styled(
+                "  Local HOME entries:",
+                Style::default().fg(DANGER).bold(),
+            )));
+            let mut names = entries.clone();
+            names.sort();
+            let max_name_chars = popup_width.saturating_sub(6) as usize;
+            for name in names.iter().take(5) {
+                let name = crate::agy::local_summary(std::slice::from_ref(name), 1);
+                let shown = ellipsize_dialog_name(&name, max_name_chars);
+                lines.push(Line::from(Span::styled(
+                    format!("  • {shown}"),
+                    Style::default().fg(DANGER),
+                )));
+            }
+            if names.len() > 5 {
+                lines.push(Line::from(Span::styled(
+                    format!("  and {} more", names.len() - 5),
+                    Style::default().fg(DANGER),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "  They exist only in this profile",
+                Style::default().fg(DANGER),
+            )));
+            lines.push(Line::from(Span::styled(
+                "  and will be deleted.",
+                Style::default().fg(DANGER),
+            )));
+            lines.push(Line::from(""));
+        }
 
-        let area = centered_rect(56, lines.len() as u16 + 2, f.area());
+        if self.selected_local_entries.is_err() {
+            lines.push(Line::from("  Esc cancel"));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled("  ", Style::default()),
+                Span::styled("y", Style::default().fg(DANGER).bold()),
+                Span::styled(" confirm   ", Style::default().fg(DIM)),
+                Span::styled("any other key", Style::default().fg(ACCENT).bold()),
+                Span::styled(" cancel", Style::default().fg(DIM)),
+            ]));
+        }
+
+        let area = centered_rect(80, lines.len() as u16 + 2, f.area());
         f.render_widget(Clear, area);
         f.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
     }
@@ -2060,7 +2130,7 @@ impl App {
 
     /// The step that makes the side effect explicit before it happens.
     fn render_add_choice_popup(&self, f: &mut Frame) {
-        let area = centered_rect(66, 17, f.area());
+        let area = centered_rect(66, 19, f.area());
         f.render_widget(Clear, area);
 
         let block = Block::default()
@@ -2120,6 +2190,13 @@ impl App {
                     Span::styled("  [o] ", Style::default().fg(ACCENT).bold()),
                     Span::styled(
                         "Log in to a Codex (ChatGPT) account",
+                        Style::default().fg(TEXT),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("  [g] ", Style::default().fg(ACCENT).bold()),
+                    Span::styled(
+                        "Log in to an Antigravity (Google) account",
                         Style::default().fg(TEXT),
                     ),
                 ]),
@@ -2439,10 +2516,36 @@ impl App {
     }
 }
 
+fn launch_command_line(tool: Tool, profile_dir: std::path::PathBuf) -> String {
+    let Ok(spec) = crate::profile::launch_spec(tool, profile_dir) else {
+        return "  unavailable for unknown tool".into();
+    };
+    if cfg!(target_os = "windows") {
+        format!(
+            "  $env:{}='{}'; {}",
+            spec.env_key,
+            spec.env_value.display(),
+            spec.program
+        )
+    } else {
+        format!(
+            "  {}='{}' {}",
+            spec.env_key,
+            spec.env_value.display(),
+            spec.program
+        )
+    }
+}
+
 fn pending_login_message(name: &str, result: &LoginOutcome, method: Option<LoginMethod>) -> String {
     if result.email.is_none() {
         if result.tool == Tool::Codex {
             return format!("Codex login completed for profile '{name}' (email unavailable).");
+        }
+        if result.tool == Tool::Antigravity {
+            return format!(
+                "Antigravity login completed for profile '{name}' (email unavailable)."
+            );
         }
         if method == Some(LoginMethod::Console) {
             return format!("Console login completed for profile '{name}' (email unavailable).");
@@ -2509,6 +2612,16 @@ fn limit_line(window: &Window, now: DateTime<Utc>) -> Line<'static> {
         ),
         Style::default().fg(color),
     ))
+}
+
+fn ellipsize_dialog_name(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        return name.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    format!("{}…", name.chars().take(max_chars - 1).collect::<String>())
 }
 
 fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
@@ -3285,6 +3398,180 @@ mod tests {
     }
 
     #[test]
+    fn delete_dialog_names_the_selected_tool_in_use() {
+        // Known-bad: the warning always says "antigravity" for every profile.
+        for (tool, expected) in [
+            (Tool::Claude, "by a claude session."),
+            (Tool::Codex, "by a codex session."),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let mut app = make_app(&tmp, &[("profile", Some(STUB_EMAIL))]);
+            let mut registry = app.manager.load_registry().unwrap();
+            registry.profiles.get_mut("profile").unwrap().tool = tool.clone();
+            fs::write(
+                app.manager.base_dir.join("registry.json"),
+                serde_json::to_vec(&registry).unwrap(),
+            )
+            .unwrap();
+            app.refresh().unwrap();
+            if tool == Tool::Claude {
+                mark_live(&app, "profile");
+            } else {
+                let sessions = app.manager.profile_dir("profile").join("sessions");
+                fs::create_dir_all(&sessions).unwrap();
+                fs::write(sessions.join("entry"), b"synthetic activity").unwrap();
+            }
+
+            app.handle_normal_key(KeyCode::Char('d'), KeyModifiers::NONE)
+                .unwrap();
+            assert_eq!(app.mode, Mode::ConfirmDelete);
+            assert!(app.selected_in_use.is_some());
+            let text = render_text_at(&mut app, 120, 40);
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn delete_dialog_keeps_long_profile_name_and_warning_inside_box() {
+        // Known-bad: passing the full name through clips the warning at 80 columns.
+        let name = "abcdefghijklmnopqrstuvwxyz1234";
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp, &[(name, None)]);
+        app.handle_normal_key(KeyCode::Char('d'), KeyModifiers::NONE)
+            .unwrap();
+        assert_eq!(app.mode, Mode::ConfirmDelete);
+
+        let narrow = render_text_at(&mut app, 80, 24);
+        assert!(
+            narrow.contains("abcdefghijklmnopqrst…? This cannot be undone."),
+            "{narrow}"
+        );
+
+        let wide = render_text_at(&mut app, 120, 40);
+        assert!(
+            wide.contains(&format!("{name}? This cannot be undone.")),
+            "{wide}"
+        );
+    }
+
+    #[test]
+    fn agy_delete_dialog_lists_local_entries_at_both_sizes_and_confirmation_removes() {
+        // Known-bad: the single unwrapped line clips names, count and loss warning at 80 columns.
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp, &[("g", None)]);
+        let mut registry = app.manager.load_registry().unwrap();
+        registry.profiles.get_mut("g").unwrap().tool = Tool::Antigravity;
+        fs::write(
+            app.manager.base_dir.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        app.refresh().unwrap();
+        let home = app.manager.profile_dir("g").join("home");
+        fs::create_dir_all(home.join(".gemini")).unwrap();
+        for name in [
+            ".claude.json",
+            ".gitconfig",
+            ".lesshst",
+            ".npmrc",
+            ".python_history",
+            ".viminfo",
+            ".wget-hsts",
+            ".zsh_history",
+        ] {
+            fs::write(home.join(name), b"local").unwrap();
+        }
+        let log = home.join(".gemini/antigravity-cli/log");
+        fs::create_dir_all(&log).unwrap();
+        fs::write(log.join("entry"), b"synthetic activity").unwrap();
+
+        app.handle_normal_key(KeyCode::Char('d'), KeyModifiers::NONE)
+            .unwrap();
+        assert_eq!(app.mode, Mode::ConfirmDelete);
+        for (width, height) in [(120, 40), (80, 24)] {
+            let text = render_text_at(&mut app, width, height);
+            for name in [
+                ".claude.json",
+                ".gitconfig",
+                ".lesshst",
+                ".npmrc",
+                ".python_history",
+            ] {
+                assert!(
+                    text.contains(name),
+                    "{width}x{height}: missing {name}: {text}"
+                );
+            }
+            assert!(text.contains("and 3 more"), "{width}x{height}: {text}");
+            // Known-bad: dropping the first loss-warning line hides where local files live.
+            assert!(
+                text.contains("They exist only in this profile"),
+                "{width}x{height}: {text}"
+            );
+            assert!(
+                text.contains("will be deleted."),
+                "{width}x{height}: {text}"
+            );
+            assert!(
+                text.contains("by an antigravity session."),
+                "{width}x{height}: {text}"
+            );
+            assert!(text.contains("that terminal."), "{width}x{height}: {text}");
+            assert!(!text.contains(".viminfo"), "{width}x{height}: {text}");
+        }
+        app.handle_confirm_delete(KeyCode::Char('y')).unwrap();
+        assert!(app.manager.get_profile("g").is_err());
+        assert!(!home.exists());
+    }
+
+    #[test]
+    fn agy_delete_dialog_marks_one_overlong_local_name_with_ellipsis() {
+        // Known-bad: a name longer than the popup line disappears without an ellipsis.
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp, &[("g", None)]);
+        let mut registry = app.manager.load_registry().unwrap();
+        registry.profiles.get_mut("g").unwrap().tool = Tool::Antigravity;
+        fs::write(
+            app.manager.base_dir.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        app.refresh().unwrap();
+        let home = app.manager.profile_dir("g").join("home");
+        fs::create_dir_all(&home).unwrap();
+        let name = "a".repeat(100);
+        fs::write(home.join(&name), b"local").unwrap();
+        app.handle_normal_key(KeyCode::Char('d'), KeyModifiers::NONE)
+            .unwrap();
+        let text = render_text_at(&mut app, 80, 24);
+        assert!(text.contains(&format!("{}…", "a".repeat(57))), "{text}");
+        assert!(!text.contains(&name), "{text}");
+    }
+
+    #[test]
+    fn agy_delete_dialog_sanitizes_local_name_controls() {
+        // Known-bad: a local filename injects a newline, tab or escape into the dialog.
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp, &[("g", None)]);
+        let mut registry = app.manager.load_registry().unwrap();
+        registry.profiles.get_mut("g").unwrap().tool = Tool::Antigravity;
+        fs::write(
+            app.manager.base_dir.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        app.refresh().unwrap();
+        let home = app.manager.profile_dir("g").join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("line\nwith\ttab\x1besc"), b"local").unwrap();
+        app.handle_normal_key(KeyCode::Char('d'), KeyModifiers::NONE)
+            .unwrap();
+        let text = render_text_at(&mut app, 80, 24);
+        assert!(text.contains("line with tab esc"), "{text:?}");
+        assert!(!text.contains('\x1b') && !text.contains('\t'), "{text:?}");
+    }
+
+    #[test]
     fn an_untouched_profile_carries_no_in_use_warning() {
         let tmp = TempDir::new().unwrap();
         let mut app = make_app(&tmp, &[("business", Some(STUB_EMAIL))]);
@@ -3329,6 +3616,146 @@ mod tests {
             app.pending,
             Some(PendingAction::CodexLogin { name: "new".into() })
         );
+    }
+
+    #[test]
+    fn antigravity_add_choice_routes_to_own_login() {
+        // Known-bad: [g] is displayed but does not queue the Antigravity backend.
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp, &[("o", Some("o@example.com"))]);
+        for key in ['g', 'G'] {
+            app.mode = Mode::AddChoice;
+            app.input_buffer = "new".into();
+            app.pending = None;
+            app.handle_add_choice(KeyCode::Char(key)).unwrap();
+            assert_eq!(
+                app.pending,
+                Some(PendingAction::AgyLogin { name: "new".into() })
+            );
+        }
+        app.mode = Mode::AddChoice;
+        let frame = render_text(&mut app);
+        assert!(frame.contains("[g]"), "{frame}");
+        assert!(frame.contains("Antigravity (Google)"), "{frame}");
+    }
+
+    #[test]
+    fn antigravity_detail_launch_uses_fake_home() {
+        // Known-bad: a Codex-or-else-Claude branch displays a Claude launch for agy.
+        let line = launch_command_line(Tool::Antigravity, "/synthetic/profile".into());
+        assert!(
+            line.contains("HOME='/synthetic/profile/home' agy"),
+            "{line}"
+        );
+        assert!(!line.contains("CLAUDE_CONFIG_DIR"));
+    }
+
+    #[test]
+    fn agy_remove_requires_force_when_tui_cannot_check_home() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp, &[("g", None)]);
+        let mut registry = app.manager.load_registry().unwrap();
+        registry.profiles.get_mut("g").unwrap().tool = Tool::Antigravity;
+        let registry_path = app.manager.base_dir.join("registry.json");
+        let original = serde_json::to_vec(&registry).unwrap();
+        fs::write(&registry_path, &original).unwrap();
+        app.refresh().unwrap();
+        let profile_dir = app.manager.profile_dir("g");
+        fs::create_dir(&profile_dir).unwrap();
+        fs::write(profile_dir.join("sentinel"), b"profile bytes").unwrap();
+
+        app.handle_normal_key(KeyCode::Char('d'), KeyModifiers::NONE)
+            .unwrap();
+        assert_eq!(app.mode, Mode::ConfirmDelete);
+        let display = render_text(&mut app);
+        assert!(display.contains("HOME could not be checked"), "{display}");
+        assert!(display.contains("HOME is not a directory"), "{display}");
+        app.handle_confirm_delete(KeyCode::Char('y')).unwrap();
+
+        assert_eq!(
+            fs::read(profile_dir.join("sentinel")).unwrap(),
+            b"profile bytes"
+        );
+        assert_eq!(fs::read(registry_path).unwrap(), original);
+    }
+
+    #[test]
+    fn antigravity_login_message_and_detail_show_missing_email_and_home() {
+        // Known-bad: agy login falls through to generic wording, or detail omits HOME or uses unknown.
+        let outcome = LoginOutcome {
+            email: None,
+            same_account_as: Vec::new(),
+            tool: Tool::Antigravity,
+        };
+        assert_eq!(
+            pending_login_message("g", &outcome, None),
+            "Antigravity login completed for profile 'g' (email unavailable)."
+        );
+        let root = TempDir::new().unwrap();
+        let nested = root
+            .path()
+            .join("simulated-macos-temporary-directory-with-a-long-prefix")
+            .join("deeply-nested-test-home");
+        fs::create_dir_all(&nested).unwrap();
+        let tmp = TempDir::new_in(nested).unwrap();
+        let mut app = make_app(&tmp, &[("g", None)]);
+        let mut registry = app.manager.load_registry().unwrap();
+        registry.profiles.get_mut("g").unwrap().tool = Tool::Antigravity;
+        fs::write(
+            app.manager.base_dir.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        app.refresh().unwrap();
+        let home = app.manager.profile_dir("g").join("home");
+        let home_len = home.display().to_string().chars().count();
+        assert!(home_len >= 90);
+        let width = u16::try_from(home_len * 2 + 40).unwrap();
+        let display = render_text_at(&mut app, width, 40);
+        assert!(display.contains("Email        —"), "{display}");
+        assert!(display.contains("Home         "), "{display}");
+        assert!(
+            display.contains(
+                &app.manager
+                    .profile_dir("g")
+                    .join("home")
+                    .display()
+                    .to_string()
+            ),
+            "{display}"
+        );
+        assert!(!display.contains("Email        unknown"));
+    }
+
+    #[test]
+    fn antigravity_refresh_is_refused_with_valid_claude_source() {
+        // Known-bad: a Codex-specific guard lets r replace an agy HOME with Claude data.
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp, &[("g", Some("g@example.com"))]);
+        fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        fs::write(
+            tmp.path().join(".claude/settings.json"),
+            b"synthetic source",
+        )
+        .unwrap();
+        let marker = app.manager.profile_dir("g").join("settings.json");
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, b"synthetic existing").unwrap();
+        app.profiles[0].tool = Tool::Antigravity;
+        app.mode = Mode::Normal;
+        app.handle_normal_key(KeyCode::Char('r'), KeyModifiers::NONE)
+            .unwrap();
+        assert_eq!(
+            app.mode,
+            Mode::Message("Refresh is Claude-only".into(), true)
+        );
+        app.mode = Mode::ConfirmRefresh;
+        app.handle_confirm_refresh(KeyCode::Char('y')).unwrap();
+        assert_eq!(
+            app.mode,
+            Mode::Message("Refresh is Claude-only".into(), true)
+        );
+        assert_eq!(fs::read(marker).unwrap(), b"synthetic existing");
     }
 
     #[test]
