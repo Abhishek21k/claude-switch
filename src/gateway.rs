@@ -244,6 +244,7 @@ pub fn parse_gateway_input(input: &str) -> Result<GatewayInput> {
         };
         let normalized = normalize_base_url(url)?;
         kept.insert("ANTHROPIC_BASE_URL".into(), normalized.clone());
+        dropped.sort_unstable();
         Ok(GatewayInput::Json {
             url: normalized,
             settings: kept,

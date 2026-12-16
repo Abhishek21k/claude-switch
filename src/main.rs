@@ -7,6 +7,7 @@ mod key;
 mod limits;
 mod profile;
 mod skills_sync;
+mod statusline;
 mod tui;
 mod usage;
 
@@ -189,6 +190,30 @@ enum Commands {
         #[command(subcommand)]
         action: Option<UsageAction>,
     },
+
+    /// Print or install a Claude Code status line
+    #[command(group(ArgGroup::new("statusline_action").args(["install", "uninstall"])))]
+    #[command(group(ArgGroup::new("statusline_target").args(["name", "all"])))]
+    Statusline {
+        /// Install the command in a profile's settings.json
+        #[arg(long, requires = "statusline_target")]
+        install: bool,
+        /// Remove a cswitch-owned status line
+        #[arg(long, requires = "statusline_target")]
+        uninstall: bool,
+        /// Registered Claude profile
+        #[arg(requires = "statusline_action")]
+        name: Option<String>,
+        /// Apply to every registered Claude profile
+        #[arg(long, requires = "statusline_action")]
+        all: bool,
+        /// Replace a status line owned by another command
+        #[arg(long, requires = "install", conflicts_with = "uninstall")]
+        force: bool,
+        /// Render without a background ledger refresh
+        #[arg(long, conflicts_with = "uninstall")]
+        no_refresh: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -201,6 +226,8 @@ enum ToolChoice {
 
 #[derive(Subcommand)]
 enum UsageAction {
+    /// Refresh the local usage ledger without printing a report
+    Refresh,
     /// Save a project label for a session
     Label { session: String, project: String },
     /// Compare priced requests with matching cost-state snapshots
@@ -323,6 +350,56 @@ fn ask_save_defaults(base_dir: &Path, input: &gateway::GatewayInput) -> Result<b
 
 fn main() -> Result<()> {
     let cli = Cli::try_parse_from(std::env::args_os()).unwrap_or_else(|error| error.exit());
+    if let Some(Commands::Statusline {
+        install: false,
+        uninstall: false,
+        no_refresh,
+        ..
+    }) = &cli.command
+    {
+        std::panic::set_hook(Box::new(|_| {}));
+        let output = std::panic::catch_unwind(|| statusline::command_line(*no_refresh))
+            .unwrap_or_else(|_| statusline::CommandOutput::fallback());
+        statusline::emit_and_refresh(output, &mut io::stdout(), statusline::spawn_refresh);
+        return Ok(());
+    }
+    if let Some(Commands::Statusline {
+        install,
+        name,
+        all,
+        force,
+        no_refresh,
+        ..
+    }) = &cli.command
+    {
+        let home =
+            dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
+        let manager = ProfileManager::with_paths_read_only(
+            home.join(".claude-switch"),
+            home.join(".claude"),
+        )?;
+        let action = if *install {
+            statusline::Action::Install {
+                no_refresh: *no_refresh,
+                force: *force,
+            }
+        } else {
+            statusline::Action::Uninstall
+        };
+        let (output, failed) = statusline::manage(
+            &manager,
+            name.as_deref(),
+            *all,
+            action,
+            &std::env::current_exe()?,
+            Utc::now(),
+        )?;
+        print!("{output}");
+        if failed {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if let Some(Commands::Key {
         action: KeyAction::Print { name },
     }) = &cli.command
@@ -527,6 +604,17 @@ fn main() -> Result<()> {
             let store = usage::store(&manager, directory)?;
             let mut verify_exit_code = 0;
             let output = match action {
+                Some(UsageAction::Refresh) => {
+                    #[cfg(debug_assertions)]
+                    if let Some(delay) = std::env::var("CSWITCH_TEST_REFRESH_DELAY_MS")
+                        .ok()
+                        .and_then(|value| value.parse::<u64>().ok())
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(delay));
+                    }
+                    store.ingest()?;
+                    String::new()
+                }
                 Some(UsageAction::Label { session, project }) => {
                     usage::report::label(&store, &session, &project)?
                 }
@@ -670,9 +758,47 @@ fn main() -> Result<()> {
                 std::process::exit(verify_exit_code);
             }
         }
+        Some(Commands::Statusline { .. }) => unreachable!("handled before manager setup"),
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod statusline_flags_tests {
+    use super::*;
+
+    #[test]
+    fn install_uninstall_targets_and_force_are_checked_by_clap() {
+        // Known-bad: accepting a target without an action or --force on uninstall.
+        for args in [
+            vec!["cswitch", "statusline", "--install"],
+            vec!["cswitch", "statusline", "--uninstall"],
+            vec!["cswitch", "statusline", "work"],
+            vec!["cswitch", "statusline", "--all"],
+            vec!["cswitch", "statusline", "--force"],
+            vec!["cswitch", "statusline", "--install", "work", "--all"],
+            vec!["cswitch", "statusline", "--uninstall", "work", "--force"],
+            vec!["cswitch", "statusline", "--install", "--uninstall", "work"],
+        ] {
+            assert!(Cli::try_parse_from(args.clone()).is_err(), "{args:?}");
+        }
+        for args in [
+            vec!["cswitch", "statusline"],
+            vec!["cswitch", "statusline", "--no-refresh"],
+            vec![
+                "cswitch",
+                "statusline",
+                "--install",
+                "work",
+                "--no-refresh",
+                "--force",
+            ],
+            vec!["cswitch", "statusline", "--uninstall", "--all"],
+        ] {
+            assert!(Cli::try_parse_from(args.clone()).is_ok(), "{args:?}");
+        }
+    }
 }
 
 fn remove_profile_with_usage(
@@ -2902,6 +3028,86 @@ mod billing_view_tests {
         assert!(info.contains("usage figures are over 24 h old"));
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        assert!(!usage.join("rates.json").exists());
+        assert!(!usage.join("billing.json").exists());
+        assert!(!usage.join(".lock").exists());
+    }
+    #[test]
+    fn read_only_views_use_cursor_freshness_without_modifying_usage_files() {
+        let tmp = TempDir::new().unwrap();
+        let manager =
+            ProfileManager::with_paths(tmp.path().join("switch"), tmp.path().join(".claude"))
+                .unwrap();
+        let now = Utc.with_ymd_and_hms(2030, 1, 8, 12, 0, 0).unwrap();
+        let mut registry = profile::Registry::default();
+        registry.profiles.insert(
+            "p".into(),
+            profile::Profile {
+                name: "p".into(),
+                tool: Tool::Claude,
+                email: Some("p@example.com".into()),
+                added: now,
+                last_used: None,
+            },
+        );
+        fs::write(
+            manager.base_dir.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(manager.profile_dir("p")).unwrap();
+        fs::write(
+            manager.profile_dir("p").join(".claude.json"),
+            r#"{"primaryApiKey":"synthetic"}"#,
+        )
+        .unwrap();
+        let usage = manager.base_dir.join("usage");
+        fs::create_dir_all(&usage).unwrap();
+        let hourly = usage::metrics::Hourly {
+            version: 1,
+            generated_at: now - chrono::Duration::hours(25),
+            rows: vec![usage::metrics::Bucket {
+                profile: "p".into(),
+                hour: now - chrono::Duration::hours(1),
+                model: "claude-opus-5".into(),
+                speed: None,
+                requests: 1,
+                input: 1_000_000,
+                output: 0,
+                cache_write_5m: 0,
+                cache_write_1h: 0,
+                cache_read: 0,
+            }],
+        };
+        let path = usage.join("hourly.json");
+        let bytes = serde_json::to_vec(&hourly).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let cursors = usage.join("cursors.json");
+        fs::write(&cursors, b"{}").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&cursors)
+            .unwrap()
+            .set_modified((now - chrono::Duration::minutes(1)).into())
+            .unwrap();
+        let paths = [&path, &cursors];
+        let state = || {
+            paths.map(|file| {
+                (
+                    fs::read(file).unwrap(),
+                    fs::metadata(file).unwrap().modified().unwrap(),
+                )
+            })
+        };
+        let before = state();
+
+        let info = info_output(&manager, "p", now).unwrap();
+        assert!(info.contains("Usage (ledger as of seconds ago)"), "{info}");
+        assert!(!info.contains("usage figures are over 24 h old"), "{info}");
+        let list = list_output(&manager, now).unwrap();
+        assert!(list.contains("$5.00"), "{list}");
+        assert!(!list.contains("usage figures as of"), "{list}");
+        assert_eq!(state(), before);
         assert!(!usage.join("rates.json").exists());
         assert!(!usage.join("billing.json").exists());
         assert!(!usage.join(".lock").exists());

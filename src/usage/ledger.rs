@@ -308,6 +308,7 @@ impl Store {
             "rates.json",
             "labels.json",
             "hourly.json",
+            "chats.json",
             "limits.jsonl",
         ] {
             restrict_permissions(&self.dir.join(name), 0o600)?;

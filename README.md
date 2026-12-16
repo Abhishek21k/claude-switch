@@ -95,8 +95,12 @@ cswitch
 | `cswitch info <name>` | Show details for a profile |
 | `cswitch remove <name> [--purge-usage] [--force]` | Delete a profile; Antigravity local HOME entries require `--force`; keep usage unless explicitly purged |
 | `cswitch usage` | Ingest local transcripts and show a 7-day token and API-equivalent cost report |
+| `cswitch usage refresh` | Refresh the local ledger without printing a report |
 | `cswitch usage label <session> <project>` | Label a past session without reopening it |
 | `cswitch usage verify` | Check matching transcript tokens against Claude Code's cost-state snapshot |
+| `cswitch statusline` | Print one Claude Code status line from stdin and local profile data |
+| `cswitch statusline --install <name> [--no-refresh] [--force]` | Install the line for a registered Claude profile; `--all` selects every Claude profile |
+| `cswitch statusline --uninstall <name>` | Remove a cswitch-owned line; `--all` selects every Claude profile |
 | `cswitch aliases` | Print shell aliases for all profiles |
 | `cswitch --help` | Full CLI help |
 
@@ -140,15 +144,41 @@ Local entries exist only in the profile, and removing the profile deletes them. 
 
 `cswitch list`, `cswitch info <name>`, and the TUI details panel show the 5-hour and 7-day plan limits from Claude Code's own cached snapshot. Each view shows when Claude Code fetched it, and marks a window as `reset` once its reset time has passed. A new profile may show `no data` until Claude Code writes a snapshot. `cswitch` reads the profile's cache without changing it, makes no network call, and never refreshes OAuth tokens.
 
+## Status line
+
+`cswitch statusline` prints one line for Claude Code's status row. These layout examples use invented values:
+
+```text
+work · acme › site · 5h 42% ↻1h20 · 7d 71% ↻Thu · ctx 142k · chat ~$1.70 · today ~$23.10
+work · acme › site · 5h 88% ↻20m · 7d 64% ↻Fri · → spare 5h 10% · ctx 142k
+work · site · 5h 42% · 7d 71%
+```
+
+The first fields identify the account and project; an internal `(unattributed)` workspace is omitted. `5h` and `7d` use Claude Code's live plan utilization and local reset time. If stdin has no limits, a subscription profile uses its saved snapshot (`~/.claude.json` for `default`), and figures older than five minutes show their age. A per-token profile has no saved-limit fallback. `→` shows the registered subscription account with the most 5-hour headroom when the current account reaches 80% on either limit. It never points to an account whose active 5-hour or weekly window rounds to 100% or more. Its saved figure also shows its age. `ctx` is the latest context size.
+
+`chat ~$` is Claude Code's running estimate on a subscription profile, and `today ~$` is today's ledger list value plus this chat's unrecorded live cost. On a per-token profile, `chat $` and `today $` are priced from the ledger and the configured rate, without `~`. `today —` means there is no priced request for today yet, and a trailing `*` means some requests have no rate. A stale `today` value shows its age. A config directory that is neither a registered Claude profile nor the default shows no ledger figure; its `chat` still uses Claude Code's live estimate. On a narrow terminal, the line drops ages, `today`, `chat`, reset times and `ctx`, shortens the project, then drops headroom and limits as needed; it never wraps. Set `NO_COLOR` to a non-empty value to disable yellow and red limit highlighting.
+
+```bash
+cswitch statusline --install work
+cswitch statusline --install --all
+cswitch statusline --install work --force
+cswitch statusline --install work --no-refresh
+cswitch statusline --uninstall work
+cswitch statusline --uninstall --all
+```
+
+Install writes only the profile's `settings.json` key `"statusLine": { "type": "command", "command": "'<absolute path to cswitch>' statusline" }`; `--no-refresh` appends that flag to the command. The shell-quoted path uses the first `cswitch` on `PATH` that points to the running binary. With Homebrew, this keeps the `bin/cswitch` link working after `brew upgrade`. If no matching executable is on `PATH`, cswitch uses its invocation path when it points to the same binary, or falls back to the running executable path. When an existing ledger is over five minutes old, its per-chat rollup is missing, or the timestamps in `hourly.json` and `chats.json` disagree, the line prints first and starts one detached `cswitch usage refresh`, throttled to one attempt per minute. A timestamp mismatch hides ledger figures until that refresh finishes. `cswitch statusline --install <name> --no-refresh` installs the same display without background refresh. Install backs up the existing settings file before replacing it, preserves unrelated settings, and refuses another command's status line unless you pass `--force`. Uninstall removes only a cswitch-owned status line, including one installed by the same executable under another file name. Copied Claude profiles keep this portable command.
+
 ## Token usage
 
-`cswitch usage` reads complete JSONL lines from the default Claude Code directory and registered profiles, then keeps deduplicated request rows in `~/.claude-switch/usage/`. Ledger rows and session records store token counters, model IDs, timestamps, project signals, absolute working directories (`cwd`), transcript file paths, and session titles up to 200 characters. Prompts and tool inputs are never stored. Its dollar column is an **API-equivalent weight**, not a subscription bill. Unknown models and fast requests without an explicit fast rate show `$*`. The editable `rates.json` is seeded once and never overwritten. Ingest makes no network call and does not change Claude Code files. The [ccusage Claude adapter notes](https://github.com/ccusage/ccusage/blob/main/rust/adapters/claude/src/README.md) describe the transcript layout and sidechain replay behavior used here.
+`cswitch usage` reads complete JSONL lines from the default Claude Code directory and registered profiles, then keeps deduplicated request rows in `~/.claude-switch/usage/`. Ledger rows and session records store token counters, model IDs, timestamps, project signals, absolute working directories (`cwd`), transcript file paths, and session titles up to 200 characters. Prompts and tool inputs are never stored. `hourly.json` holds hourly totals, and `chats.json` holds per-session totals and one project signal per session. Its dollar column is an **API-equivalent weight**, not a subscription bill. Unknown models and fast requests without an explicit fast rate show `$*`. The editable `rates.json` is seeded once and never overwritten. Ingest makes no network call and does not change Claude Code files. The [ccusage Claude adapter notes](https://github.com/ccusage/ccusage/blob/main/rust/adapters/claude/src/README.md) describe the transcript layout and sidechain replay behavior used here.
 
 ```bash
 cswitch usage --since 30d --by project
 cswitch usage --since all --profile work --json
 cswitch usage --explain <session-id>
 cswitch usage --unattributed
+cswitch usage refresh
 cswitch usage label <session-id> <workspace/project>
 cswitch usage verify
 cswitch usage alias 'acme/claude-x.5' claude-opus-5-5

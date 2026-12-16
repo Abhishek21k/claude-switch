@@ -47,7 +47,7 @@ pub fn floor_hour(time: DateTime<Utc>) -> DateTime<Utc> {
         .with_nanosecond(0)
         .unwrap()
 }
-pub fn write(dir: &Path, ledger: &Ledger, now: DateTime<Utc>) -> anyhow::Result<()> {
+pub(super) fn rollup(ledger: &Ledger, now: DateTime<Utc>) -> Hourly {
     let mut grouped = BTreeMap::<(String, DateTime<Utc>, String, Option<String>), Bucket>::new();
     for r in &ledger.requests {
         let key = (
@@ -75,31 +75,36 @@ pub fn write(dir: &Path, ledger: &Ledger, now: DateTime<Utc>) -> anyhow::Result<
         b.cache_write_1h += r.cache_write_1h;
         b.cache_read += r.cache_read;
     }
-    let rows = grouped.into_values().collect::<Vec<_>>();
-    if read(dir).is_some_and(|cache| cache.rows == rows) {
-        return Ok(());
+    Hourly {
+        version: 1,
+        generated_at: now,
+        rows: grouped.into_values().collect(),
     }
+}
+
+pub(super) fn save(dir: &Path, hourly: &Hourly) -> anyhow::Result<()> {
     atomic::write_private(
         &dir.join("hourly.json"),
-        &serde_json::to_vec_pretty(&Hourly {
-            version: 1,
-            generated_at: now,
-            rows,
-        })?,
+        &serde_json::to_vec_pretty(hourly)?,
     )
 }
+
+pub fn read_stored(dir: &Path) -> Option<Hourly> {
+    let value: Hourly = serde_json::from_slice(&fs::read(dir.join("hourly.json")).ok()?).ok()?;
+    (value.version == 1).then_some(value)
+}
+
+pub fn freshness(dir: &Path, stored: DateTime<Utc>) -> DateTime<Utc> {
+    // Cursors are stamped after a completed ingest, even when neither rollup changes.
+    fs::metadata(dir.join("cursors.json"))
+        .and_then(|meta| meta.modified())
+        .map_or(stored, |modified| stored.max(DateTime::from(modified)))
+}
+
 pub fn read(dir: &Path) -> Option<Hourly> {
-    let mut value: Hourly =
-        serde_json::from_slice(&fs::read(dir.join("hourly.json")).ok()?).ok()?;
-    if value.version != 1 {
-        return None;
-    }
-    // Cursors are saved last and stamped after each completed ingest,
-    // including refreshes that leave the hourly rows unchanged.
-    if let Ok(modified) = fs::metadata(dir.join("cursors.json")).and_then(|meta| meta.modified()) {
-        value.generated_at = value.generated_at.max(DateTime::from(modified));
-    }
-    Some(value)
+    let mut hourly = read_stored(dir)?;
+    hourly.generated_at = freshness(dir, hourly.generated_at);
+    Some(hourly)
 }
 #[derive(Default, Clone, Debug)]
 pub struct Amount {
@@ -1325,6 +1330,12 @@ mod persistence_tests {
         assert_eq!(first.rows[0].cache_write_1h, 40);
         assert_eq!(first.rows[0].cache_read, 50);
         assert_eq!(first.rows[0].speed.as_deref(), Some("fast"));
+        let first_chat = super::super::chats::read(&store.dir).unwrap();
+        assert_eq!(first_chat.rows.len(), 1);
+        assert_eq!(first_chat.rows[0].session, "s");
+        assert_eq!(first_chat.rows[0].requests, 1);
+        assert_eq!(first_chat.rows[0].tokens(), [10, 20, 30, 40, 50]);
+        assert_eq!(first_chat.rows[0].speed.as_deref(), Some("fast"));
         fs::write(
             project.join("a.jsonl"),
             format!("{}\n{}\n{}\n", record("1"), record("1"), record("2")),
@@ -1339,6 +1350,10 @@ mod persistence_tests {
         assert_eq!(second.rows[0].cache_write_1h, 80);
         assert_eq!(second.rows[0].cache_read, 100);
         assert_eq!(second.rows[0].speed.as_deref(), Some("fast"));
+        let second_chat = super::super::chats::read(&store.dir).unwrap();
+        assert_eq!(second_chat.rows.len(), 1);
+        assert_eq!(second_chat.rows[0].requests, 2);
+        assert_eq!(second_chat.rows[0].tokens(), [20, 40, 60, 80, 100]);
     }
     #[test]
     fn hourly_rollup_keeps_fast_and_standard_requests_separate() {
@@ -1454,6 +1469,9 @@ mod persistence_tests {
         let old = Utc::now() - Duration::hours(25);
         let mut hourly: Hourly = serde_json::from_slice(&fs::read(&hourly_path).unwrap()).unwrap();
         hourly.generated_at = old;
+        let mut chats = crate::usage::chats::read(&store.dir).unwrap();
+        chats.generated_at = old;
+        crate::usage::chats::save(&store.dir, &chats).unwrap();
         fs::write(&hourly_path, serde_json::to_vec_pretty(&hourly).unwrap()).unwrap();
         fs::File::options()
             .write(true)
@@ -1488,6 +1506,9 @@ mod persistence_tests {
         let mut hourly: Hourly = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let old = Utc::now() - Duration::days(2);
         hourly.generated_at = old;
+        let mut chats = crate::usage::chats::read(&store.dir).unwrap();
+        chats.generated_at = old;
+        crate::usage::chats::save(&store.dir, &chats).unwrap();
         let original = serde_json::to_vec_pretty(&hourly).unwrap();
         fs::write(&path, &original).unwrap();
         fs::File::options()
