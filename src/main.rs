@@ -1,4 +1,8 @@
 mod atomic;
+mod codex;
+mod exe;
+mod gateway;
+mod key;
 mod limits;
 mod profile;
 mod skills_sync;
@@ -7,21 +11,19 @@ mod usage;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use clap::{ArgGroup, Parser, Subcommand};
-use limits::{Limits, Window, format_info, read_limits};
-use profile::{LoginOutcome, ProfileManager, detect_current_account};
+use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
+use limits::{Limits, Window, format_info, parse_limits, read_claude_json};
+use profile::{LoginMethod, LoginOutcome, ProfileManager, Tool, detect_current_account};
 use skills_sync::{SyncAction, SyncOptions, SyncReport};
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 
 #[derive(Parser)]
 #[command(
     name = "cswitch",
-    about = "Multi-account profile manager for Claude Code",
-    long_about = "Manage multiple Claude Code accounts using isolated config directories.\n\
-                  Each profile keeps its own credentials and settings, links shared skills,\n\
-                  and launches Claude with CLAUDE_CONFIG_DIR set.",
+    about = "Multi-account profile manager for Claude Code and Codex",
+    long_about = "Manage Claude Code and Codex accounts using isolated profile directories.",
     version,
     after_help = "\
 Quick start:
@@ -79,6 +81,9 @@ enum Commands {
         /// Off by default: separate sessions per profile are usually the point.
         #[arg(long)]
         include_history: bool,
+        /// Tool to log in to; Codex always starts a new login and cannot copy an account
+        #[arg(long, value_enum, default_value_t = ToolChoice::Claude)]
+        tool: ToolChoice,
     },
 
     /// Log in to a new Claude account and save it as a profile (skips detection prompt)
@@ -93,6 +98,24 @@ enum Commands {
         /// the account granted is whichever one the browser is signed in as.
         #[arg(long)]
         email: Option<String>,
+        /// Authenticate using Anthropic Console API billing
+        #[arg(long)]
+        console: bool,
+        /// Tool to log in to
+        #[arg(long, value_enum, default_value_t = ToolChoice::Claude)]
+        tool: ToolChoice,
+    },
+
+    /// Manage a profile's local Anthropic API key
+    Key {
+        #[command(subcommand)]
+        action: KeyAction,
+    },
+
+    /// Manage saved gateway settings
+    Gateway {
+        #[command(subcommand)]
+        action: GatewayAction,
     },
 
     /// Remove a saved profile
@@ -104,7 +127,7 @@ enum Commands {
         purge_usage: bool,
     },
 
-    /// Launch Claude Code with a specific profile
+    /// Launch the selected profile's tool
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Use {
         /// Profile name to use
@@ -164,6 +187,12 @@ enum Commands {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ToolChoice {
+    Claude,
+    Codex,
+}
+
 #[derive(Subcommand)]
 enum UsageAction {
     /// Save a project label for a session
@@ -172,13 +201,98 @@ enum UsageAction {
     Verify,
 }
 
+#[derive(Subcommand)]
+enum KeyAction {
+    /// Save a key read from hidden terminal input or one stdin line
+    Set {
+        name: String,
+        #[arg(long)]
+        replace_helper: bool,
+        /// Remove credential entries already present in the profile's env
+        #[arg(long)]
+        replace_env_credentials: bool,
+    },
+    /// Remove the saved key and cswitch-managed helper
+    Clear { name: String },
+    /// Print a saved key for Claude Code's apiKeyHelper
+    #[command(hide = true)]
+    Print { name: String },
+}
+
+#[derive(Subcommand)]
+enum GatewayAction {
+    /// List saved gateway URLs and setting names
+    List,
+    /// Forget defaults for a base URL
+    Forget { url: String },
+}
+
+fn ask_save_defaults(base_dir: &Path, input: &gateway::GatewayInput) -> Result<bool> {
+    let gateway::GatewayInput::Json {
+        url,
+        settings,
+        dropped,
+    } = input
+    else {
+        return Ok(false);
+    };
+    println!(
+        "Read settings: {}.",
+        settings.keys().cloned().collect::<Vec<_>>().join(", ")
+    );
+    if !dropped.is_empty() {
+        println!("Ignored credential names: {}.", dropped.join(", "));
+    }
+    let existing = gateway::read_defaults(base_dir)?;
+    let replace = existing.get(url).is_some_and(|old| old != settings);
+    let suffix = if replace {
+        " (replaces the saved ones)"
+    } else {
+        ""
+    };
+    loop {
+        print!(
+            "Save these {} settings as the defaults for {url}? [Y/n]{suffix} ",
+            settings.len()
+        );
+        io::stdout().flush()?;
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line)? == 0 {
+            anyhow::bail!("Gateway defaults answer cancelled.");
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "" | "y" | "yes" => return Ok(true),
+            "n" | "no" => return Ok(false),
+            _ => {}
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::try_parse_from(std::env::args_os()).unwrap_or_else(|error| error.exit());
+    if let Some(Commands::Key {
+        action: KeyAction::Print { name },
+    }) = &cli.command
+    {
+        let base_dir = dirs::home_dir()
+            .ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?
+            .join(".claude-switch");
+        if let Err((code, phrase)) = key::print_key(
+            &base_dir,
+            name,
+            io::stdout().is_terminal(),
+            &mut io::stdout(),
+        ) {
+            eprintln!("{phrase}");
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
     let manager = ProfileManager::new()?;
 
     match cli.command {
         None | Some(Commands::Ui) => {
-            let app = tui::App::new(manager)?;
+            let app = tui::App::new(manager)?.with_executable(std::env::current_exe()?);
             app.run()?;
         }
 
@@ -190,20 +304,114 @@ fn main() -> Result<()> {
             name,
             force,
             include_history,
+            tool,
         }) => {
-            handle_add(&manager, &name, force, include_history)?;
+            if tool == ToolChoice::Codex {
+                if force || include_history {
+                    anyhow::bail!("Codex login does not support --force or --include-history.");
+                }
+                report_login(&name, &manager.login_codex_profile(&name)?);
+            } else {
+                handle_add(&manager, &name, force, include_history)?;
+            }
         }
 
         Some(Commands::Login {
             name,
             include_history,
             email,
+            console,
+            tool,
         }) => {
-            let outcome = manager.login_profile(&name, include_history, email.as_deref())?;
+            if tool == ToolChoice::Codex {
+                if console || email.is_some() || include_history {
+                    anyhow::bail!(
+                        "Codex login does not support --console, --email or --include-history."
+                    );
+                }
+                report_login(&name, &manager.login_codex_profile(&name)?);
+                return Ok(());
+            }
+            let method = if console {
+                LoginMethod::Console
+            } else {
+                LoginMethod::ClaudeAi
+            };
+            let outcome =
+                manager.login_profile(&name, include_history, email.as_deref(), method)?;
             report_login(&name, &outcome);
         }
 
+        Some(Commands::Key { action }) => match action {
+            KeyAction::Set {
+                name,
+                replace_helper,
+                replace_env_credentials,
+            } => {
+                let terminal = io::stdin().is_terminal();
+                let input = key::read_key_input()?;
+                key::validate_key_input(&input)?;
+                key::precheck_set_key(&manager, &name, replace_helper, replace_env_credentials)?;
+                let gateway_input = if terminal {
+                    key::read_gateway_input(&key::gateway_display(&manager, &name))?
+                } else {
+                    gateway::GatewayInput::Keep
+                };
+                let save_defaults = ask_save_defaults(&manager.base_dir, &gateway_input)?;
+                let executable = std::env::current_exe()?;
+                let result = key::set_key_with_gateway(
+                    &manager,
+                    &name,
+                    &input,
+                    &executable,
+                    replace_helper,
+                    replace_env_credentials,
+                    &gateway_input,
+                    save_defaults,
+                    Utc::now(),
+                )?;
+                println!("API key saved for profile '{name}'.");
+                for line in result.gateway_lines {
+                    println!("{line}");
+                }
+                if result.running_session {
+                    println!("Restart this profile's running Claude sessions to use the key.");
+                }
+                if result.overrides_subscription {
+                    println!("The key overrides the subscription; billing moves to the API.");
+                }
+                if result.build_path {
+                    println!(
+                        "Warning: this helper points at a build directory; install cswitch and rerun `key set`."
+                    );
+                }
+            }
+            KeyAction::Clear { name } => {
+                let result = key::clear_key(&manager, &name, Utc::now())?;
+                println!(
+                    "API key removed for profile '{name}'. Fallback: {}.",
+                    result.fallback
+                );
+                if result.foreign_helper {
+                    println!("A foreign apiKeyHelper remains in settings.json.");
+                }
+                if let Some(line) = result.gateway_line {
+                    println!("{line}");
+                }
+            }
+            KeyAction::Print { .. } => unreachable!("handled before manager setup"),
+        },
+
+        Some(Commands::Gateway { action }) => match action {
+            GatewayAction::List => print!("{}", gateway::list(&manager.base_dir)?),
+            GatewayAction::Forget { url } => println!(
+                "Forgot saved defaults for {}.",
+                gateway::forget(&manager.base_dir, &url)?
+            ),
+        },
+
         Some(Commands::Remove { name, purge_usage }) => {
+            profile::validate_profile_component(&name)?;
             if purge_usage {
                 manager.get_profile(&name)?;
                 let directory = std::env::var_os("CSWITCH_USAGE_DIR").map(std::path::PathBuf::from);
@@ -219,7 +427,7 @@ fn main() -> Result<()> {
         }
 
         Some(Commands::Use { name, args }) => {
-            manager.launch_claude(&name, &args)?;
+            manager.launch_profile(&name, &args)?;
         }
 
         Some(Commands::Sync {
@@ -229,15 +437,7 @@ fn main() -> Result<()> {
             adopt,
         }) => {
             let opts = SyncOptions { dry_run, adopt };
-            let names = if all {
-                manager
-                    .list_profiles()?
-                    .into_iter()
-                    .map(|profile| profile.name)
-                    .collect::<Vec<_>>()
-            } else {
-                vec![name.expect("clap requires a name or --all")]
-            };
+            let names = sync_target_names(&manager, all, name)?;
             let home = dirs::home_dir()
                 .ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
             let (output, failed) = sync_profile_blocks(&manager, &names, &opts, &home, all)?;
@@ -247,29 +447,7 @@ fn main() -> Result<()> {
             }
         }
 
-        Some(Commands::Info { name }) => match manager.get_profile(&name) {
-            Ok(p) => {
-                let dir = manager.profile_dir(&p.name);
-                println!("Name:      {}", p.name);
-                println!("Email:     {}", p.email.as_deref().unwrap_or("unknown"));
-                println!("Added:     {}", p.added.format("%Y-%m-%d %H:%M UTC"));
-                println!(
-                    "Last used: {}",
-                    p.last_used
-                        .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
-                        .unwrap_or("never".to_string())
-                );
-                println!("Directory: {}", dir.display());
-                print!("{}", format_info(&read_limits(&dir), Utc::now()));
-                println!();
-                println!("Launch:");
-                println!("  cswitch use {}", p.name);
-            }
-            Err(e) => {
-                eprintln!("Error: {}", e);
-                std::process::exit(1);
-            }
-        },
+        Some(Commands::Info { name }) => print!("{}", info_output(&manager, &name, Utc::now())?),
 
         Some(Commands::Aliases) => {
             println!("{}", manager.generate_aliases()?);
@@ -318,21 +496,109 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn info_output(manager: &ProfileManager, name: &str, now: DateTime<Utc>) -> Result<String> {
+    let profile = manager.get_profile(name)?;
+    let dir = manager.profile_dir(&profile.name);
+    let mut output = format!(
+        "Name:      {}\nTool:      {}\nEmail:     {}\n",
+        profile.name,
+        profile.tool.label(),
+        profile.email.as_deref().unwrap_or("unknown")
+    );
+    if profile.tool == Tool::Claude {
+        let claude = read_claude_json(&dir);
+        let auth = key::read_auth_mode(manager, &profile.name, claude.clone());
+        output.push_str(&format!(
+            "Auth:      {}\nGateway:   {}\n",
+            auth.label(),
+            key::gateway_info(manager, &profile.name)
+        ));
+        let limits = claude
+            .map(|json| json.map_or(Limits::Unreadable, |value| parse_limits(&value)))
+            .unwrap_or(Limits::Unreadable);
+        output.push_str(&format_info(&limits, now));
+    } else {
+        output.push_str("Auth:      —\nGateway:   —\n");
+        if profile.tool == Tool::Codex {
+            let plan = manager
+                .codex_identity(&profile.name)
+                .and_then(|identity| identity.plan_type)
+                .unwrap_or_else(|| "—".into());
+            output.push_str(&format!("Plan:      {plan}\n"));
+        }
+        output.push_str("Plan limits: —\n");
+    }
+    output.push_str(&format!(
+        "Added:     {}\nLast used: {}\nDirectory: {}\n\nLaunch:\n  cswitch use {}\n",
+        profile.added.format("%Y-%m-%d %H:%M UTC"),
+        profile
+            .last_used
+            .map(|time| time.format("%Y-%m-%d %H:%M UTC").to_string())
+            .unwrap_or_else(|| "never".to_string()),
+        dir.display(),
+        profile.name
+    ));
+    Ok(output)
+}
+
 fn list_output(manager: &ProfileManager, now: DateTime<Utc>) -> Result<String> {
     let profiles = manager.list_profiles()?;
     if profiles.is_empty() {
         return Ok("No profiles found. Add one with:\n  cswitch add <name>\n".to_string());
     }
     let header = format!(
-        "{:<20} {:<32} {:<7} {:<18} {:<11} {}",
-        "NAME", "EMAIL", "5H", "7D", "AS OF", "LAST USED"
+        "{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}",
+        "NAME", "TOOL", "EMAIL", "5H", "7D", "AS OF", "LAST USED"
     );
     let mut output = format!("{}\n{}\n", header, "─".repeat(header.chars().count()));
     let mut saw_reset = false;
     let mut saw_flag = false;
+    let mut saw_api = false;
 
     for profile in profiles {
-        let limits = read_limits(&manager.profile_dir(&profile.name));
+        let name: String = profile.name.chars().take(20).collect();
+        let email: String = profile
+            .email
+            .as_deref()
+            .unwrap_or("—")
+            .chars()
+            .take(30)
+            .collect();
+        let tool = profile.tool.label();
+        let last_used = profile
+            .last_used
+            .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| "never".to_string());
+        if profile.tool != Tool::Claude {
+            output.push_str(&format!(
+                "{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}\n",
+                name, tool, email, "—", "—", "—", last_used
+            ));
+            continue;
+        }
+        let dir = manager.profile_dir(&profile.name);
+        let claude = read_claude_json(&dir);
+        let auth = key::read_auth_mode(manager, &profile.name, claude.clone());
+        let limits = claude
+            .map(|json| json.map_or(Limits::Unreadable, |value| parse_limits(&value)))
+            .unwrap_or(Limits::Unreadable);
+        if auth.api_billed() {
+            saw_api = true;
+            output.push_str(&format!(
+                "{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}\n",
+                name,
+                tool,
+                email,
+                "—",
+                "—",
+                "api",
+                profile
+                    .last_used
+                    .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_else(|| "never".to_string())
+            ));
+            continue;
+        }
         let (session, weekly, age) = match &limits {
             Limits::Snapshot(snapshot) => {
                 let session = list_window(snapshot.session(), now, false);
@@ -345,19 +611,13 @@ fn list_output(manager: &ProfileManager, now: DateTime<Utc>) -> Result<String> {
             Limits::AccountMismatch => ("—".to_string(), "—".to_string(), "mismatch".to_string()),
             Limits::Unreadable => ("—".to_string(), "—".to_string(), "unreadable".to_string()),
         };
-        let last_used = profile
-            .last_used
-            .map(|time| time.format("%Y-%m-%d %H:%M").to_string())
-            .unwrap_or_else(|| "never".to_string());
         output.push_str(&format!(
-            "{:<20} {:<32} {:<7} {:<18} {:<11} {}\n",
-            profile.name,
-            profile.email.as_deref().unwrap_or("—"),
-            session,
-            weekly,
-            age,
-            last_used
+            "{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}\n",
+            name, tool, email, session, weekly, age, last_used
         ));
+    }
+    if saw_api {
+        output.push_str("\napi = billed per token, no plan limits\n");
     }
     if saw_reset || saw_flag {
         let mut parts = Vec::new();
@@ -417,6 +677,23 @@ fn sync_profile_blocks(
         }
     }
     Ok((output, failed))
+}
+
+fn sync_target_names(
+    manager: &ProfileManager,
+    all: bool,
+    name: Option<String>,
+) -> Result<Vec<String>> {
+    if all {
+        Ok(manager
+            .list_profiles()?
+            .into_iter()
+            .filter(|profile| profile.tool == Tool::Claude)
+            .map(|profile| profile.name)
+            .collect())
+    } else {
+        Ok(vec![name.expect("clap requires a name or --all")])
+    }
 }
 
 fn sync_header(name: &str, dry_run: bool) -> String {
@@ -539,15 +816,17 @@ fn handle_add(
     force: bool,
     include_history: bool,
 ) -> Result<()> {
+    profile::validate_new_profile_name(name)?;
     match detect_current_account() {
         Some(acct) => {
             let email = acct.email.as_deref().unwrap_or("unknown");
             println!("Active Claude session detected: {}\n", email);
             println!("  [c]  Copy this session as profile '{}'", name);
             println!("  [l]  Login to a different account for profile '{}'", name);
+            println!("  [p]  Log in with the Anthropic Console (API billing)");
             println!();
 
-            let choice = prompt_choice("Choice [c/l]: ", &['c', 'l'])?;
+            let choice = prompt_choice("Choice [c/l/p]: ", &['c', 'l', 'p'])?;
 
             match choice {
                 'c' => {
@@ -571,7 +850,17 @@ fn handle_add(
                     }
                 }
                 'l' => {
-                    let outcome = manager.login_profile(name, include_history, None)?;
+                    let outcome = manager.login_profile(
+                        name,
+                        include_history,
+                        None,
+                        LoginMethod::ClaudeAi,
+                    )?;
+                    report_login(name, &outcome);
+                }
+                'p' => {
+                    let outcome =
+                        manager.login_profile(name, include_history, None, LoginMethod::Console)?;
                     report_login(name, &outcome);
                 }
                 _ => unreachable!(),
@@ -580,7 +869,14 @@ fn handle_add(
         None => {
             // No active session — go straight to login
             println!("No active Claude session found. Opening Claude for login…\n");
-            let outcome = manager.login_profile(name, include_history, None)?;
+            println!("  [l]  Log in with a Claude subscription");
+            println!("  [p]  Log in with the Anthropic Console (API billing)");
+            let method = if prompt_choice("Choice [l/p]: ", &['l', 'p'])? == 'p' {
+                LoginMethod::Console
+            } else {
+                LoginMethod::ClaudeAi
+            };
+            let outcome = manager.login_profile(name, include_history, None, method)?;
             report_login(name, &outcome);
         }
     }
@@ -593,11 +889,7 @@ fn handle_add(
 /// say so plainly — the usual cause is a browser that was still signed in, and
 /// silently listing the email would look like a different account was added.
 fn report_login(name: &str, outcome: &LoginOutcome) {
-    println!(
-        "\nProfile '{}' registered (account: {}).",
-        name,
-        outcome.display_email()
-    );
+    println!("\n{}", login_confirmation(name, outcome));
 
     let others: Vec<&str> = outcome
         .same_account_as
@@ -608,16 +900,36 @@ fn report_login(name: &str, outcome: &LoginOutcome) {
 
     if !others.is_empty() {
         println!(
-            "\n  Note: this is the same Claude account as: {}",
+            "\n  Note: this is the same {} account as: {}",
+            outcome.tool.label(),
             others.join(", ")
         );
-        println!("  If you meant to add a different account, sign out of claude.ai");
-        println!(
-            "  (or use a private window) and run: cswitch remove {name} && cswitch login {name}"
-        );
+        if outcome.tool == Tool::Claude {
+            println!("  If you meant to add a different account, sign out of claude.ai");
+            println!(
+                "  (or use a private window) and run: cswitch remove {name} && cswitch login {name}"
+            );
+        } else if outcome.tool == Tool::Codex {
+            println!("  To use a different Codex account, sign out of ChatGPT in the browser");
+            println!(
+                "  (or use a private window), then run: cswitch remove {name} && cswitch login {name} --tool codex"
+            );
+        }
     }
 
     println!("\nLaunch with: cswitch use {}", name);
+}
+
+fn login_confirmation(name: &str, outcome: &LoginOutcome) -> String {
+    if outcome.tool == Tool::Codex && outcome.email.is_none() {
+        format!("Codex login completed for profile '{name}' (email unavailable).")
+    } else {
+        format!(
+            "Profile '{}' registered (account: {}).",
+            name,
+            outcome.display_email()
+        )
+    }
 }
 
 fn prompt_choice(prompt: &str, valid: &[char]) -> Result<char> {
@@ -652,6 +964,182 @@ mod tests {
     use crate::skills_sync::SyncEntry;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn codex_login_without_identity_has_explicit_cli_confirmation() {
+        // Known-bad: a successful login with unreadable claims reports an unnamed account.
+        let outcome = LoginOutcome {
+            email: None,
+            same_account_as: Vec::new(),
+            tool: Tool::Codex,
+        };
+        assert_eq!(
+            login_confirmation("work", &outcome),
+            "Codex login completed for profile 'work' (email unavailable)."
+        );
+    }
+
+    #[test]
+    fn console_and_key_cli_surfaces_parse_without_key_argument() {
+        // Known-bad: dropping --console or accepting a secret as a positional argument.
+        assert!(matches!(
+            Cli::try_parse_from(["cswitch", "login", "n", "--console"])
+                .unwrap()
+                .command,
+            Some(Commands::Login { console: true, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["cswitch", "key", "set", "n", "--replace-helper"])
+                .unwrap()
+                .command,
+            Some(Commands::Key {
+                action: KeyAction::Set {
+                    replace_helper: true,
+                    ..
+                }
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["cswitch", "key", "set", "n", "--replace-env-credentials"])
+                .unwrap()
+                .command,
+            Some(Commands::Key {
+                action: KeyAction::Set {
+                    replace_env_credentials: true,
+                    ..
+                }
+            })
+        ));
+        assert!(Cli::try_parse_from(["cswitch", "key", "set", "n", "synthetic-secret"]).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(["cswitch", "gateway", "list"])
+                .unwrap()
+                .command,
+            Some(Commands::Gateway {
+                action: GatewayAction::List
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "cswitch",
+                "gateway",
+                "forget",
+                "https://gateway.example.com"
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Gateway {
+                action: GatewayAction::Forget { .. }
+            })
+        ));
+    }
+
+    #[test]
+    fn g13_gateway_canary_never_reaches_views_or_non_key_files() {
+        // Known-bad: a provider token gets copied from pasted JSON into settings, defaults or a backup.
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        let manager = ProfileManager::with_paths(temp.path().join("base"), source.clone()).unwrap();
+        manager.add_profile_from("api", &source).unwrap();
+        fs::write(
+            manager.profile_dir("api").join("settings.json"),
+            r#"{"theme":"dark"}"#,
+        )
+        .unwrap();
+        let executable = temp.path().join("cswitch");
+        fs::write(&executable, "synthetic executable").unwrap();
+        let key_canary = "TESTKEY-CANARY";
+        let token_canary = "TOKEN-CANARY";
+        let input = gateway::parse_gateway_input(&format!(r#"{{"env":{{"ANTHROPIC_BASE_URL":"https://gateway.example.com","ANTHROPIC_AUTH_TOKEN":"{token_canary}","ANTHROPIC_CUSTOM_HEADERS":"{token_canary}","ANTHROPIC_MODEL":"vendor/claude-model"}}}}"#)).unwrap();
+        let outcome = key::set_key_with_gateway(
+            &manager,
+            "api",
+            key_canary,
+            &executable,
+            false,
+            false,
+            &input,
+            true,
+            Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(key::key_path(&manager.base_dir, "api")).unwrap(),
+            format!("{key_canary}\n")
+        );
+        let info = format!(
+            "{} {}",
+            key::read_auth_mode(&manager, "api", Ok(None)).label(),
+            key::gateway_info(&manager, "api")
+        );
+        let list = list_output(&manager, Utc::now()).unwrap();
+        let gateways = gateway::list(&manager.base_dir).unwrap();
+        for output in [outcome.gateway_lines.join("\n"), info, list, gateways] {
+            assert!(!output.contains(token_canary));
+            assert!(!output.contains(key_canary));
+        }
+        let clear = key::clear_key(&manager, "api", Utc::now()).unwrap();
+        assert!(clear.gateway_line.unwrap().contains("gateway.example.com"));
+        assert!(!key::key_path(&manager.base_dir, "api").exists());
+        fn all_files(root: &Path, output: &mut Vec<u8>) {
+            for entry in fs::read_dir(root).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    all_files(&path, output);
+                } else {
+                    output.extend(fs::read(path).unwrap());
+                }
+            }
+        }
+        let mut files = Vec::new();
+        all_files(&manager.base_dir, &mut files);
+        assert!(
+            !files
+                .windows(token_canary.len())
+                .any(|window| window == token_canary.as_bytes())
+        );
+        assert!(
+            !files
+                .windows(key_canary.len())
+                .any(|window| window == key_canary.as_bytes())
+        );
+    }
+
+    #[test]
+    fn list_marks_api_billed_rows_and_keeps_width() {
+        // Known-bad: API-billed profiles show no data instead of api.
+        let tmp = TempDir::new().unwrap();
+        let source = tmp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        let manager = ProfileManager::with_paths(tmp.path().join("base"), source.clone()).unwrap();
+        manager.add_profile_from("console", &source).unwrap();
+        manager.add_profile_from("key", &source).unwrap();
+        fs::write(
+            manager.profile_dir("console").join(".claude.json"),
+            r#"{"primaryApiKey":"synthetic"}"#,
+        )
+        .unwrap();
+        fs::write(
+            manager.profile_dir("key").join("settings.json"),
+            r#"{"apiKeyHelper":"cswitch key print key"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(manager.base_dir.join("keys")).unwrap();
+        fs::write(key::key_path(&manager.base_dir, "key"), "synthetic\n").unwrap();
+        let output = list_output(&manager, Utc::now()).unwrap();
+        let rows: Vec<&str> = output
+            .lines()
+            .filter(|line| line.starts_with("console") || line.starts_with("key "))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|line| line.split_whitespace().any(|field| field == "api"))
+        );
+        assert!(output.contains("api = billed per token, no plan limits"));
+        assert!(output.lines().all(|line| line.chars().count() <= 120));
+    }
 
     #[test]
     fn usage_cli_accepts_report_label_verify_and_purge_surfaces() {
@@ -742,6 +1230,7 @@ mod tests {
                 name.to_string(),
                 Profile {
                     name: name.to_string(),
+                    tool: Tool::Claude,
                     email: Some(email.to_string()),
                     added: now,
                     last_used,
@@ -773,19 +1262,21 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
 
         let header = format!(
-            "{:<20} {:<32} {:<7} {:<18} {:<11} {}",
-            "NAME", "EMAIL", "5H", "7D", "AS OF", "LAST USED"
+            "{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}",
+            "NAME", "TOOL", "EMAIL", "5H", "7D", "AS OF", "LAST USED"
         );
         let expected = format!(
-            "{header}\n{}\n{:<20} {:<32} {:<7} {:<18} {:<11} {}\n{:<20} {:<32} {:<7} {:<18} {:<11} {}\n",
+            "{header}\n{}\n{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}\n{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}\n",
             "─".repeat(header.chars().count()),
             "active",
+            "claude",
             "thirtyx.characters@example.com",
             "12%",
             "88% █████████░",
             "1 h ago",
             "2030-01-07 06:31",
             "fresh",
+            "claude",
             "b@example.com",
             "—",
             "—",
@@ -803,15 +1294,17 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
         let changed = list_output(&manager, now).unwrap();
         let expected_changed = format!(
-            "{header}\n{}\n{:<20} {:<32} {:<7} {:<18} {:<11} {}\n{:<20} {:<32} {:<7} {:<18} {:<11} {}\n\nreset = that window restarted after the snapshot was taken · ! = Claude Code flags this limit\n",
+            "{header}\n{}\n{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}\n{:<20} {:<12} {:<30} {:<7} {:<18} {:<11} {}\n\nreset = that window restarted after the snapshot was taken · ! = Claude Code flags this limit\n",
             "─".repeat(header.chars().count()),
             "active",
+            "claude",
             "thirtyx.characters@example.com",
             "reset",
             "88% █████████░ !",
             "1 h ago",
             "2030-01-07 06:31",
             "fresh",
+            "claude",
             "b@example.com",
             "—",
             "—",
@@ -831,7 +1324,7 @@ mod tests {
             .unwrap()
             .split_whitespace()
             .collect();
-        assert_eq!(fields[2..5], ["—", "—", "mismatch"]);
+        assert_eq!(fields[3..6], ["—", "—", "mismatch"]);
         assert!(!mismatch.contains("88%"));
     }
 
@@ -1079,5 +1572,119 @@ mod tests {
                 .is_symlink()
         );
         assert!(sync_profile_blocks(&manager, &["bad".into()], &opts, home, false).is_err());
+    }
+
+    #[test]
+    fn codex_add_and_login_flags_parse() {
+        // Known-bad: --tool codex is missing from add or login.
+        assert!(matches!(
+            Cli::try_parse_from(["cswitch", "add", "o", "--tool", "codex"])
+                .unwrap()
+                .command,
+            Some(Commands::Add {
+                tool: ToolChoice::Codex,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["cswitch", "login", "o", "--tool", "codex"])
+                .unwrap()
+                .command,
+            Some(Commands::Login {
+                tool: ToolChoice::Codex,
+                ..
+            })
+        ));
+    }
+
+    fn mixed_tool_manager(tmp: &TempDir) -> ProfileManager {
+        let manager =
+            ProfileManager::with_paths(tmp.path().join("switch"), tmp.path().join(".claude"))
+                .unwrap();
+        let mut registry = Registry::default();
+        for (name, tool) in [
+            ("c", Tool::Claude),
+            ("o", Tool::Codex),
+            ("u", Tool::Unknown("martian".into())),
+        ] {
+            registry.profiles.insert(
+                name.into(),
+                Profile {
+                    name: name.into(),
+                    tool: tool.clone(),
+                    email: Some(format!("{}@example.com", "x".repeat(30))),
+                    added: Utc::now(),
+                    last_used: None,
+                },
+            );
+            fs::create_dir_all(manager.profile_dir(name)).unwrap();
+            if tool != Tool::Claude {
+                fs::write(manager.profile_dir(name).join(".claude.json"), b"not JSON").unwrap();
+            }
+        }
+        fs::write(
+            manager.base_dir.join("registry.json"),
+            serde_json::to_vec(&registry).unwrap(),
+        )
+        .unwrap();
+        manager
+    }
+
+    #[test]
+    fn mixed_list_has_tool_column_and_skips_codex_limits() {
+        // Known-bad: Codex list rows read Claude limits or exceed 120 columns with a 30-character email.
+        let tmp = TempDir::new().unwrap();
+        let manager = mixed_tool_manager(&tmp);
+        let output = list_output(&manager, Utc::now()).unwrap();
+        assert!(output.contains("o                    codex"), "{output}");
+        assert!(
+            output.contains("u                    unknown tool"),
+            "{output}"
+        );
+        assert!(output.lines().all(|line| line.chars().count() <= 120));
+        let codex_row = output.lines().find(|line| line.starts_with("o ")).unwrap();
+        assert!(codex_row.contains("—       —"), "{codex_row}");
+        assert!(!codex_row.contains("unreadable"), "{codex_row}");
+    }
+
+    #[test]
+    fn info_uses_tool_specific_fields_and_keeps_claude_output() {
+        // Known-bad: every known tool takes the Claude info branch and reads .claude.json.
+        let tmp = TempDir::new().unwrap();
+        let manager = mixed_tool_manager(&tmp);
+        let auth = br#"{"tokens":{"id_token":"h.eyJlbWFpbCI6Im9AZXhhbXBsZS5jb20iLCJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9wbGFuX3R5cGUiOiJwbHVzIn19.s"}}"#;
+        fs::write(manager.profile_dir("o").join("auth.json"), auth).unwrap();
+        let now = DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let codex = info_output(&manager, "o", now).unwrap();
+        for expected in [
+            "Tool:      codex\n",
+            "Auth:      —\n",
+            "Gateway:   —\n",
+            "Plan:      plus\n",
+            "Plan limits: —\n",
+        ] {
+            assert!(codex.contains(expected), "{codex}");
+        }
+        assert!(!codex.contains("unreadable"), "{codex}");
+
+        let profile = manager.get_profile("c").unwrap();
+        let claude = info_output(&manager, "c", now).unwrap();
+        let expected = format!(
+            "Name:      c\nTool:      claude\nEmail:     {}\nAuth:      not logged in\nGateway:   the Anthropic API\nPlan limits: the file couldn't be read.\nAdded:     {}\nLast used: never\nDirectory: {}\n\nLaunch:\n  cswitch use c\n",
+            profile.email.unwrap(),
+            profile.added.format("%Y-%m-%d %H:%M UTC"),
+            manager.profile_dir("c").display()
+        );
+        assert_eq!(claude, expected);
+    }
+
+    #[test]
+    fn sync_all_selects_only_claude_profiles() {
+        // Known-bad: --all includes Codex homes in Claude skills sync.
+        let tmp = TempDir::new().unwrap();
+        let manager = mixed_tool_manager(&tmp);
+        assert_eq!(sync_target_names(&manager, true, None).unwrap(), ["c"]);
     }
 }

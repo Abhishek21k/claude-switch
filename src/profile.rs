@@ -1,7 +1,9 @@
+use crate::codex;
+use crate::key::{remove_key, strip_copied_helper};
 use crate::skills_sync::{self, SyncAction, SyncOptions, SyncReport};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
@@ -14,9 +16,573 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
+    #[serde(default)]
+    pub tool: Tool,
     pub email: Option<String>,
     pub added: DateTime<Utc>,
     pub last_used: Option<DateTime<Utc>>,
+}
+
+#[cfg(test)]
+mod stage_b_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    const SYNTHETIC_CODEX_AUTH: &[u8] =
+        br#"{"tokens":{"id_token":"h.eyJlbWFpbCI6Im9AZXhhbXBsZS5jb20ifQ.s"}}"#;
+
+    fn manager(tmp: &TempDir) -> ProfileManager {
+        ProfileManager::with_paths(tmp.path().join("switch"), tmp.path().join(".claude")).unwrap()
+    }
+
+    fn register(manager: &ProfileManager, name: &str, tool: Tool, email: &str) {
+        register_with_email(manager, name, tool, Some(email));
+    }
+
+    fn register_with_email(manager: &ProfileManager, name: &str, tool: Tool, email: Option<&str>) {
+        let mut registry = manager.load_registry().unwrap();
+        registry.profiles.insert(
+            name.into(),
+            Profile {
+                name: name.into(),
+                tool,
+                email: email.map(str::to_owned),
+                added: Utc::now(),
+                last_used: None,
+            },
+        );
+        manager.save_registry(&registry).unwrap();
+        fs::create_dir_all(manager.profile_dir(name)).unwrap();
+    }
+
+    #[test]
+    fn legacy_registry_defaults_to_claude() {
+        // Known-bad: requiring `tool` breaks registries written before Stage B.
+        let tmp = TempDir::new().unwrap();
+        let manager = manager(&tmp);
+        fs::write(&manager.registry_path, r#"{"profiles":{"old":{"name":"old","email":"old@example.com","added":"2030-01-01T00:00:00Z","last_used":null}}}"#).unwrap();
+        assert_eq!(manager.get_profile("old").unwrap().tool, Tool::Claude);
+    }
+
+    #[test]
+    fn unknown_tool_loads_and_refuses_use_and_login() {
+        // Known-bad: a strict enum fails the whole registry instead of isolating the unknown profile.
+        let tmp = TempDir::new().unwrap();
+        let manager = manager(&tmp);
+        fs::write(&manager.registry_path, r#"{"profiles":{"alien":{"name":"alien","tool":"martian","email":"alien@example.com","added":"2030-01-01T00:00:00Z","last_used":null}}}"#).unwrap();
+        fs::create_dir_all(manager.profile_dir("alien")).unwrap();
+        assert_eq!(
+            manager.get_profile("alien").unwrap().tool,
+            Tool::Unknown("martian".into())
+        );
+        assert!(
+            manager
+                .prepare_launch("alien")
+                .unwrap_err()
+                .to_string()
+                .contains("unknown tool")
+        );
+        fs::remove_dir_all(manager.profile_dir("alien")).unwrap();
+        assert!(
+            manager
+                .prepare_launch("alien")
+                .unwrap_err()
+                .to_string()
+                .contains("unknown tool")
+        );
+        assert!(
+            manager
+                .login_codex_profile("alien")
+                .unwrap_err()
+                .to_string()
+                .contains("unknown tool")
+        );
+    }
+
+    #[test]
+    fn unknown_tool_value_survives_unrelated_save_without_aliases() {
+        // Known-bad: serde(other) rewrites an unknown tool as "unknown" on the next save.
+        for raw_tool in ["martian", "antigravity"] {
+            let tmp = TempDir::new().unwrap();
+            let manager = manager(&tmp);
+            let registry = format!(
+                r#"{{"profiles":{{"alien":{{"name":"alien","tool":"{raw_tool}","email":"alien@example.com","added":"2030-01-01T00:00:00Z","last_used":null}}}}}}"#
+            );
+            fs::write(&manager.registry_path, registry).unwrap();
+            register(&manager, "other", Tool::Claude, "other@example.com");
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&manager.registry_path).unwrap()).unwrap();
+            assert_eq!(saved["profiles"]["alien"]["tool"], raw_tool);
+            let profiles = manager.list_profiles().unwrap();
+            assert_eq!(
+                manager.get_profile("alien").unwrap().tool.label(),
+                "unknown tool"
+            );
+            let shell = manager.generate_shell_aliases(&profiles).unwrap();
+            let powershell = manager.generate_powershell_aliases(&profiles).unwrap();
+            assert!(!shell.contains("alien"), "{shell}");
+            assert!(!powershell.contains("alien"), "{powershell}");
+            assert!(shell.contains("claude-other"));
+            assert!(powershell.contains("claude-other"));
+        }
+    }
+
+    #[test]
+    fn codex_seed_copies_only_five_warm_entries() {
+        // Known-bad: a skip list misses a new versioned sqlite file or copies auth.json.
+        let tmp = TempDir::new().unwrap();
+        let source = tmp.path().join(".codex");
+        let dest = tmp.path().join("profile");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        for name in ["config.toml", "AGENTS.md"] {
+            fs::write(source.join(name), "synthetic warm state").unwrap();
+        }
+        for name in ["agents", "rules", "skills"] {
+            fs::create_dir_all(source.join(name)).unwrap();
+            fs::write(source.join(name).join("entry"), "synthetic warm state").unwrap();
+        }
+        for name in [
+            "auth.json",
+            "installation_id",
+            "history.jsonl",
+            "session_index.jsonl",
+            "logs_2.sqlite",
+            "logs_2.sqlite-shm",
+            "logs_2.sqlite-wal",
+            "state_5.sqlite",
+            "thread_history_1.sqlite",
+            "goals_1.sqlite",
+            "queue_1.sqlite",
+            "memories_1.sqlite",
+            "models_cache.json",
+            "version.json",
+            "tui-thread-reference-capabilities",
+            ".personality_migration",
+            ".sandbox_migration",
+        ] {
+            fs::write(source.join(name), "synthetic excluded state").unwrap();
+        }
+        for stem in [
+            "logs_2",
+            "state_5",
+            "thread_history_1",
+            "goals_1",
+            "queue_1",
+            "memories_1",
+        ] {
+            for suffix in ["", ".sqlite", ".sqlite-shm", ".sqlite-wal"] {
+                fs::write(
+                    source.join(format!("{stem}{suffix}")),
+                    "synthetic excluded state",
+                )
+                .unwrap();
+            }
+        }
+        for name in [
+            "secrets",
+            "sessions",
+            "archived_sessions",
+            "memories",
+            "packages",
+            "cache",
+            ".tmp",
+            "tmp",
+            "log",
+            "plugins",
+            "attachments",
+            "shell_snapshots",
+            "bin",
+            "ipc",
+            "app-server-control",
+            "app-server-daemon",
+            "mcp-oauth-locks",
+            "thread-writer-locks",
+        ] {
+            fs::create_dir_all(source.join(name)).unwrap();
+            fs::write(source.join(name).join("entry"), "synthetic excluded state").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(source.join("agents/entry"), source.join("skills/linked"))
+            .unwrap();
+        seed_codex_from(&source, &dest).unwrap();
+        let mut entries: Vec<String> = fs::read_dir(&dest)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            ["AGENTS.md", "agents", "config.toml", "rules", "skills"]
+        );
+        #[cfg(unix)]
+        assert!(dest.join("skills/linked").is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_seed_keeps_top_level_skills_symlink() {
+        // Known-bad: metadata() follows the linked skills directory and copies its tree.
+        let tmp = TempDir::new().unwrap();
+        let source = tmp.path().join("source");
+        let dest = tmp.path().join("dest");
+        let linked = tmp.path().join("linked-skills");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::create_dir_all(&linked).unwrap();
+        fs::write(linked.join("first"), "synthetic").unwrap();
+        std::os::unix::fs::symlink(&linked, source.join("skills")).unwrap();
+        assert!(seed_codex_from(&source, &dest).unwrap());
+        assert!(
+            fs::symlink_metadata(dest.join("skills"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(dest.join("skills")).unwrap(), linked);
+        fs::write(linked.join("later"), "synthetic").unwrap();
+        assert!(dest.join("skills/later").exists());
+    }
+
+    #[test]
+    fn codex_seed_without_source_leaves_destination_empty() {
+        // Known-bad: a missing source home blocks a first login with a read error.
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let missing = tmp.path().join("absent");
+        assert!(!seed_codex_from(&missing, &dest).unwrap());
+        let file = tmp.path().join("source-file");
+        fs::write(&file, "synthetic").unwrap();
+        assert!(!seed_codex_from(&file, &dest).unwrap());
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn launch_spec_sets_exactly_the_selected_tool_home() {
+        // Known-bad: a Codex launch inherits the Claude env key instead of CODEX_HOME.
+        let dir = PathBuf::from("/synthetic/profile");
+        assert_eq!(
+            launch_spec(Tool::Codex, dir.clone()).unwrap(),
+            LaunchSpec {
+                program: "codex",
+                env_key: "CODEX_HOME",
+                env_value: dir.clone()
+            }
+        );
+        assert_eq!(
+            launch_spec(Tool::Claude, dir.clone()).unwrap(),
+            LaunchSpec {
+                program: "claude",
+                env_key: "CLAUDE_CONFIG_DIR",
+                env_value: dir
+            }
+        );
+    }
+
+    #[test]
+    fn codex_source_uses_nonempty_override() {
+        // Known-bad: an empty CODEX_HOME redirects seeding away from the default home.
+        let home = Path::new("/synthetic/home");
+        assert_eq!(codex_source_home(home, None), home.join(".codex"));
+        assert_eq!(
+            codex_source_home(home, Some(std::ffi::OsStr::new(""))),
+            home.join(".codex")
+        );
+        assert_eq!(
+            codex_source_home(home, Some(std::ffi::OsStr::new("/synthetic/other"))),
+            PathBuf::from("/synthetic/other")
+        );
+    }
+
+    #[test]
+    fn codex_login_verdict_accepts_valid_identity() {
+        // Known-bad: successful login and status still reject a valid local identity.
+        assert_eq!(
+            codex_login_verdict(true, true, true, Some(SYNTHETIC_CODEX_AUTH))
+                .unwrap()
+                .unwrap()
+                .email,
+            "o@example.com"
+        );
+    }
+
+    #[test]
+    fn codex_login_command_failure_refuses_registration() {
+        // Known-bad: a failed browser login is accepted because an old auth.json remains,
+        // or is reported as a missing auth.json instead of a failed login.
+        assert_eq!(
+            codex_login_verdict(false, true, true, Some(SYNTHETIC_CODEX_AUTH))
+                .unwrap_err()
+                .message("work"),
+            "Codex login did not complete for profile 'work'. Nothing was registered."
+        );
+    }
+
+    #[test]
+    fn codex_login_status_failure_refuses_registration() {
+        // Known-bad: a failed `login status` with auth.json present reports the file as missing.
+        assert_eq!(
+            codex_login_verdict(true, false, true, Some(SYNTHETIC_CODEX_AUTH))
+                .unwrap_err()
+                .message("work"),
+            "Codex login status failed for profile 'work'. Nothing was registered."
+        );
+    }
+
+    #[test]
+    fn codex_missing_auth_file_refuses_registration() {
+        // Known-bad: exit code zero alone registers a profile without auth.json,
+        // or reports a failed login status instead of the missing file.
+        assert_eq!(
+            codex_login_verdict(true, true, false, None)
+                .unwrap_err()
+                .message("work"),
+            "Codex did not leave auth.json. Nothing was registered."
+        );
+    }
+
+    #[test]
+    fn codex_unreadable_identity_still_registers_without_email() {
+        // Known-bad: successful login with auth.json containing unreadable claims is discarded.
+        assert_eq!(codex_login_verdict(true, true, true, Some(b"{}")), Ok(None));
+        assert_eq!(codex_login_verdict(true, true, true, None), Ok(None));
+    }
+
+    #[test]
+    fn mixed_aliases_are_tool_scoped() {
+        // Known-bad: Codex receives a claude- alias or an overlong email comment breaks the line limit.
+        let tmp = TempDir::new().unwrap();
+        let manager = manager(&tmp);
+        register(&manager, "c", Tool::Claude, "same@example.com");
+        register(&manager, "o", Tool::Codex, "same@example.com");
+        register(
+            &manager,
+            "long",
+            Tool::Codex,
+            &format!("{}@example.com", "x".repeat(150)),
+        );
+        let aliases = manager.generate_aliases().unwrap();
+        assert!(aliases.contains("claude-c"));
+        assert!(aliases.contains("codex-o"));
+        assert!(!aliases.contains("claude-o"));
+        assert!(aliases.lines().all(|line| line.chars().count() <= 120));
+        assert!(aliases.contains("alias codex-long='cswitch use long'"));
+        let powershell = manager
+            .generate_powershell_aliases(&manager.list_profiles().unwrap())
+            .unwrap();
+        assert!(powershell.contains("function codex-o { cswitch use o @args }"));
+        assert!(powershell.lines().all(|line| line.chars().count() <= 120));
+        assert!(powershell.contains("function codex-long { cswitch use long @args }"));
+    }
+
+    #[test]
+    fn long_profile_names_keep_aliases_in_both_shells() {
+        // Known-bad: the display line limit replaces long aliases with a comment.
+        let tmp = TempDir::new().unwrap();
+        let manager = manager(&tmp);
+        let claude_name = "c".repeat(50);
+        let codex_name = "o".repeat(50);
+        register(&manager, &claude_name, Tool::Claude, "c@example.com");
+        register(&manager, &codex_name, Tool::Codex, "o@example.com");
+        let profiles = manager.list_profiles().unwrap();
+        let shell = manager.generate_shell_aliases(&profiles).unwrap();
+        let powershell = manager.generate_powershell_aliases(&profiles).unwrap();
+        for (prefix, name) in [("claude", claude_name), ("codex", codex_name)] {
+            assert!(
+                shell.contains(&format!("alias {prefix}-{name}='cswitch use {name}'")),
+                "{shell}"
+            );
+            assert!(
+                powershell.contains(&format!(
+                    "function {prefix}-{name} {{ cswitch use {name} @args }}"
+                )),
+                "{powershell}"
+            );
+        }
+        assert!(!shell.contains("alias omitted"));
+        assert!(!powershell.contains("alias omitted"));
+    }
+
+    #[test]
+    fn long_profile_names_without_email_keep_aliases_in_both_shells() {
+        // Known-bad: the no-comment return in limit_alias_line replaces long aliases
+        // with "# alias omitted: profile name exceeds 120 columns".
+        let tmp = TempDir::new().unwrap();
+        let manager = manager(&tmp);
+        let claude_name = "c".repeat(50);
+        let codex_name = "o".repeat(50);
+        register_with_email(&manager, &claude_name, Tool::Claude, None);
+        register_with_email(&manager, &codex_name, Tool::Codex, None);
+        let profiles = manager.list_profiles().unwrap();
+        assert!(profiles.iter().all(|profile| profile.email.is_none()));
+        let shell = manager.generate_shell_aliases(&profiles).unwrap();
+        let powershell = manager.generate_powershell_aliases(&profiles).unwrap();
+        for (prefix, name) in [("claude", claude_name), ("codex", codex_name)] {
+            assert!(
+                shell.contains(&format!("alias {prefix}-{name}='cswitch use {name}'")),
+                "{shell}"
+            );
+            assert!(
+                powershell.contains(&format!(
+                    "function {prefix}-{name} {{ cswitch use {name} @args }}"
+                )),
+                "{powershell}"
+            );
+        }
+        assert!(!shell.contains("alias omitted"));
+        assert!(!powershell.contains("alias omitted"));
+    }
+
+    #[test]
+    fn same_email_across_tools_is_not_the_same_account() {
+        // Known-bad: same-account detection compares email across Claude and Codex.
+        let tmp = TempDir::new().unwrap();
+        let manager = manager(&tmp);
+        register(&manager, "c", Tool::Claude, "same@example.com");
+        register(&manager, "o", Tool::Codex, "same@example.com");
+        assert_eq!(
+            manager
+                .profiles_with_email("same@example.com", Tool::Codex)
+                .unwrap(),
+            ["o"]
+        );
+        assert_eq!(
+            manager
+                .profiles_with_email("same@example.com", Tool::Claude)
+                .unwrap(),
+            ["c"]
+        );
+    }
+
+    #[test]
+    fn codex_log_marker_counts_as_activity() {
+        // Known-bad: only Claude session markers are checked for Codex profiles.
+        let tmp = TempDir::new().unwrap();
+        let manager = manager(&tmp);
+        register(&manager, "o", Tool::Codex, "o@example.com");
+        fs::create_dir_all(manager.profile_dir("o").join("log")).unwrap();
+        fs::write(manager.profile_dir("o").join("log/entry"), "synthetic").unwrap();
+        assert!(manager.maybe_in_use("o").is_some());
+    }
+
+    #[test]
+    fn codex_skills_sync_refuses_and_launch_skips_it() {
+        // Known-bad: Codex launch links Claude skills into its own skills directory.
+        let tmp = TempDir::new().unwrap();
+        let manager = manager(&tmp);
+        register(&manager, "o", Tool::Codex, "o@example.com");
+        assert!(
+            manager
+                .sync_skills(
+                    "o",
+                    &SyncOptions {
+                        dry_run: false,
+                        adopt: vec![]
+                    }
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("Claude-only")
+        );
+        assert!(!manager.profile_dir("o").join("skills").exists());
+        assert_eq!(manager.prepare_launch("o").unwrap().spec.program, "codex");
+        assert!(!manager.profile_dir("o").join("skills").exists());
+    }
+
+    #[test]
+    fn codex_nested_session_rewrite_counts_as_recent_activity() {
+        // Known-bad: checking only the sessions/ directory misses a rewrite several levels below it.
+        let tmp = TempDir::new().unwrap();
+        let manager = manager(&tmp);
+        register(&manager, "o", Tool::Codex, "o@example.com");
+        let sessions = manager.profile_dir("o").join("sessions");
+        let year = sessions.join("2030");
+        let month = year.join("01");
+        fs::create_dir_all(&month).unwrap();
+        let session = month.join("session.jsonl");
+        fs::write(&session, "synthetic").unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_secs(3600);
+        for directory in [&sessions, &year, &month] {
+            fs::File::open(directory)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        assert!(manager.maybe_in_use("o").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_activity_walk_does_not_follow_directory_link() {
+        // Known-bad: metadata() follows a linked sessions directory outside the profile.
+        let tmp = TempDir::new().unwrap();
+        let manager = manager(&tmp);
+        register(&manager, "o", Tool::Codex, "o@example.com");
+        let profile = manager.profile_dir("o");
+        let sessions = profile.join("sessions");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, sessions.join("linked")).unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_secs(3600);
+        for directory in [&profile, &sessions] {
+            fs::File::open(directory)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        fs::write(outside.join("fresh"), "synthetic").unwrap();
+        assert_eq!(manager.maybe_in_use("o"), None);
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Tool {
+    #[default]
+    Claude,
+    Codex,
+    Unknown(String),
+}
+
+impl Tool {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Unknown(_) => "unknown tool",
+        }
+    }
+
+    fn alias_prefix(&self) -> Option<&'static str> {
+        match self {
+            Self::Claude => Some("claude"),
+            Self::Codex => Some("codex"),
+            Self::Unknown(_) => None,
+        }
+    }
+}
+
+impl Serialize for Tool {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let value = match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Unknown(value) => value,
+        };
+        serializer.serialize_str(value)
+    }
+}
+
+impl<'de> Deserialize<'de> for Tool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "claude" => Self::Claude,
+            "codex" => Self::Codex,
+            _ => Self::Unknown(value),
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -34,6 +600,58 @@ pub struct Registry {
 pub struct LoginOutcome {
     pub email: Option<String>,
     pub same_account_as: Vec<String>,
+    pub tool: Tool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginMethod {
+    ClaudeAi,
+    Console,
+}
+
+pub fn login_args(method: LoginMethod, email_hint: Option<&str>) -> Vec<String> {
+    let mut args = vec!["auth".to_string(), "login".to_string()];
+    if method == LoginMethod::Console {
+        args.push("--console".to_string());
+    }
+    if let Some(hint) = email_hint.map(str::trim).filter(|hint| !hint.is_empty()) {
+        args.extend(["--email".to_string(), hint.to_string()]);
+    }
+    args
+}
+
+pub fn login_verdict(
+    method: LoginMethod,
+    status_json: &serde_json::Value,
+) -> Result<Option<String>> {
+    if status_json
+        .get("loggedIn")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+    {
+        bail!("Claude did not report an authenticated session.");
+    }
+    let email = status_json
+        .get("email")
+        .and_then(serde_json::Value::as_str)
+        .filter(|email| !email.trim().is_empty())
+        .map(str::to_string);
+    let managed_console_key = status_json
+        .get("apiKeySource")
+        .and_then(serde_json::Value::as_str)
+        == Some("/login managed key");
+    match method {
+        LoginMethod::ClaudeAi
+            if !managed_console_key
+                && status_json
+                    .get("authMethod")
+                    .is_none_or(|value| value.as_str() == Some("claude.ai")) =>
+        {
+            Ok(email)
+        }
+        LoginMethod::Console if managed_console_key => Ok(email),
+        _ => bail!("Claude did not report the requested login method."),
+    }
 }
 
 impl LoginOutcome {
@@ -50,16 +668,52 @@ pub struct ProfileManager {
     pub profiles_dir: PathBuf,
     registry_path: PathBuf,
     claude_home: PathBuf,
+    codex_home: PathBuf,
+    codex_source_label: &'static str,
 }
 
+#[derive(Debug)]
 struct LaunchPreparation {
-    profile_dir: PathBuf,
+    spec: LaunchSpec,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct LaunchSpec {
+    pub program: &'static str,
+    pub env_key: &'static str,
+    pub env_value: PathBuf,
+}
+
+pub fn launch_spec(tool: Tool, profile_dir: PathBuf) -> Result<LaunchSpec> {
+    let (program, env_key) = match tool {
+        Tool::Claude => ("claude", "CLAUDE_CONFIG_DIR"),
+        Tool::Codex => ("codex", "CODEX_HOME"),
+        Tool::Unknown(_) => bail!("Profile has an unknown tool; cannot use or log in."),
+    };
+    Ok(LaunchSpec {
+        program,
+        env_key,
+        env_value: profile_dir,
+    })
+}
+
+fn codex_source_home(home: &Path, configured: Option<&std::ffi::OsStr>) -> PathBuf {
+    configured
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"))
 }
 
 impl ProfileManager {
     pub fn new() -> Result<Self> {
         let home = dirs::home_dir().context("Cannot determine home directory")?;
-        Self::with_base_dir(home.join(".claude-switch"))
+        let mut manager = Self::with_base_dir(home.join(".claude-switch"))?;
+        let configured = std::env::var_os("CODEX_HOME");
+        manager.codex_home = codex_source_home(&home, configured.as_deref());
+        if configured.as_deref().is_some_and(|value| !value.is_empty()) {
+            manager.codex_source_label = "CODEX_HOME";
+        }
+        Ok(manager)
     }
 
     /// Build a manager rooted at an arbitrary directory.
@@ -75,6 +729,10 @@ impl ProfileManager {
 
     /// Inject both roots so tests never consult the caller's real home.
     pub fn with_paths(base_dir: PathBuf, claude_home: PathBuf) -> Result<Self> {
+        let home = base_dir
+            .parent()
+            .context("Cannot determine parent of profile base directory")?;
+        let codex_home = home.join(".codex");
         let profiles_dir = base_dir.join("profiles");
         let registry_path = base_dir.join("registry.json");
         fs::create_dir_all(&profiles_dir)?;
@@ -83,6 +741,8 @@ impl ProfileManager {
             profiles_dir,
             registry_path,
             claude_home,
+            codex_home,
+            codex_source_label: "~/.codex",
         })
     }
 
@@ -190,6 +850,7 @@ impl ProfileManager {
     /// Copies `~/.claude/` dir, `~/.claude.json` (home root), and on macOS
     /// extracts Keychain credentials into `.credentials.json`.
     pub fn add_profile(&self, name: &str, include_history: bool) -> Result<Profile> {
+        validate_new_profile_name(name)?;
         let home = self
             .claude_home
             .parent()
@@ -205,6 +866,7 @@ impl ProfileManager {
 
     /// Same as `add_profile` but overwrites an existing profile.
     pub fn add_profile_force(&self, name: &str, include_history: bool) -> Result<Profile> {
+        validate_new_profile_name(name)?;
         let home = self
             .claude_home
             .parent()
@@ -246,9 +908,14 @@ impl ProfileManager {
     }
 
     pub fn remove_profile(&self, name: &str) -> Result<()> {
+        validate_profile_component(name)?;
         let mut registry = self.load_registry()?;
-        if !registry.profiles.contains_key(name) {
-            bail!("Profile '{}' not found.", name);
+        let profile = registry
+            .profiles
+            .get(name)
+            .context(format!("Profile '{name}' not found."))?;
+        if profile.tool == Tool::Claude {
+            remove_key(&self.base_dir, name)?;
         }
         let dest = self.profile_dir(name);
         if dest.exists() {
@@ -274,6 +941,7 @@ impl ProfileManager {
     }
 
     pub fn get_profile(&self, name: &str) -> Result<Profile> {
+        validate_profile_component(name)?;
         let registry = self.load_registry()?;
         registry
             .profiles
@@ -287,6 +955,7 @@ impl ProfileManager {
     }
 
     fn require_profile_dir(&self, name: &str) -> Result<PathBuf> {
+        validate_profile_component(name)?;
         let profile_dir = self.profile_dir(name);
         if !profile_dir.exists() {
             bail!(
@@ -299,7 +968,9 @@ impl ProfileManager {
     }
 
     pub fn sync_skills(&self, name: &str, opts: &SyncOptions) -> Result<SyncReport> {
-        self.get_profile(name)?;
+        if self.get_profile(name)?.tool != Tool::Claude {
+            bail!("Skills sync is Claude-only.");
+        }
         skills_sync::sync_skills(
             &self.claude_home.join("skills"),
             &self.require_profile_dir(name)?.join("skills"),
@@ -322,9 +993,24 @@ impl ProfileManager {
     pub fn seconds_since_session_write(&self, name: &str) -> Option<u64> {
         let dir = self.profile_dir(name);
         let now = SystemTime::now();
-        SESSION_ACTIVITY_MARKERS
+        let tool = self
+            .get_profile(name)
+            .map(|profile| profile.tool)
+            .unwrap_or(Tool::Claude);
+        let markers = match tool {
+            Tool::Claude => SESSION_ACTIVITY_MARKERS,
+            Tool::Codex => CODEX_ACTIVITY_MARKERS,
+            Tool::Unknown(_) => return None,
+        };
+        markers
             .iter()
-            .filter_map(|marker| newest_write(&dir.join(marker)))
+            .filter_map(|marker| {
+                if tool == Tool::Codex {
+                    newest_write_tree(&dir.join(marker))
+                } else {
+                    newest_write(&dir.join(marker))
+                }
+            })
             // A timestamp ahead of the clock means skew, not staleness. Round it
             // to "just now" so skew can never make a live profile look idle.
             .map(|t| now.duration_since(t).map(|d| d.as_secs()).unwrap_or(0))
@@ -353,70 +1039,88 @@ impl ProfileManager {
             .any(|entry| dir.join(entry).exists())
     }
 
-    /// Launch `claude` with `CLAUDE_CONFIG_DIR` pointed at the named profile.
-    pub fn launch_claude(&self, name: &str, args: &[OsString]) -> Result<()> {
+    /// Launch the selected tool with its own home pointed at the named profile.
+    pub fn launch_profile(&self, name: &str, args: &[OsString]) -> Result<()> {
         let preparation = self.prepare_launch(name)?;
-        let mut command = std::process::Command::new("claude");
-        command
-            .args(args)
-            .env("CLAUDE_CONFIG_DIR", &preparation.profile_dir);
+        let spec = preparation.spec;
+        let mut command = std::process::Command::new(spec.program);
+        command.args(args).env(spec.env_key, &spec.env_value);
 
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             let error = command.exec();
-            Err(error).context("Failed to launch claude. Is it installed and in your PATH?")
+            Err(error).with_context(|| {
+                format!(
+                    "Failed to launch {}. Is it installed and in your PATH?",
+                    spec.program
+                )
+            })
         }
         #[cfg(not(unix))]
         {
-            let status = command
-                .status()
-                .context("Failed to launch claude. Is it installed and in your PATH?")?;
+            let status = command.status().with_context(|| {
+                format!(
+                    "Failed to launch {}. Is it installed and in your PATH?",
+                    spec.program
+                )
+            })?;
             std::process::exit(status.code().unwrap_or(1));
         }
     }
 
     fn prepare_launch(&self, name: &str) -> Result<LaunchPreparation> {
-        let profile_dir = self.require_profile_dir(name)?;
+        let profile = self.get_profile(name)?;
+        let profile_dir = self.profile_dir(name);
+        let spec = launch_spec(profile.tool.clone(), profile_dir.clone())?;
+        if !profile_dir.exists() {
+            bail!(
+                "Profile directory for '{}' not found. Re-add it with: cswitch add {}",
+                name,
+                name
+            );
+        }
         let mut warnings = Vec::new();
-        match self.sync_skills(
-            name,
-            &SyncOptions {
-                dry_run: false,
-                adopt: Vec::new(),
-            },
-        ) {
-            Ok(report) => {
-                let changed: Vec<&str> = report
-                    .entries
-                    .iter()
-                    .filter(|entry| {
-                        matches!(
-                            entry.action,
-                            SyncAction::Linked
-                                | SyncAction::Migrated { .. }
-                                | SyncAction::RemovedDangling
-                        )
-                    })
-                    .map(|entry| entry.name.as_str())
-                    .collect();
-                if let Some(summary) = skill_change_summary("synced", &changed) {
-                    eprintln!("{summary}");
+        if profile.tool == Tool::Claude {
+            match self.sync_skills(
+                name,
+                &SyncOptions {
+                    dry_run: false,
+                    adopt: Vec::new(),
+                },
+            ) {
+                Ok(report) => {
+                    let changed: Vec<&str> = report
+                        .entries
+                        .iter()
+                        .filter(|entry| {
+                            matches!(
+                                entry.action,
+                                SyncAction::Linked
+                                    | SyncAction::Migrated { .. }
+                                    | SyncAction::RemovedDangling
+                            )
+                        })
+                        .map(|entry| entry.name.as_str())
+                        .collect();
+                    if let Some(summary) = skill_change_summary("synced", &changed) {
+                        eprintln!("{summary}");
+                    }
+                    let copied: Vec<&str> = report
+                        .entries
+                        .iter()
+                        .filter(|entry| matches!(entry.action, SyncAction::Copied { .. }))
+                        .map(|entry| entry.name.as_str())
+                        .collect();
+                    if let Some(summary) = skill_change_summary("copied", &copied) {
+                        eprintln!("{summary}");
+                    }
+                    if report.has_failures() {
+                        warnings.push("some skills could not be synced".to_string());
+                    }
                 }
-                let copied: Vec<&str> = report
-                    .entries
-                    .iter()
-                    .filter(|entry| matches!(entry.action, SyncAction::Copied { .. }))
-                    .map(|entry| entry.name.as_str())
-                    .collect();
-                if let Some(summary) = skill_change_summary("copied", &copied) {
-                    eprintln!("{summary}");
-                }
-                if report.has_failures() {
-                    warnings.push("some skills could not be synced".to_string());
-                }
+                Err(e) => warnings.push(format!("could not sync skills: {e}")),
             }
-            Err(e) => warnings.push(format!("could not sync skills: {e}")),
         }
         let bookkeeping = (|| -> Result<()> {
             let mut registry = self.load_registry()?;
@@ -432,7 +1136,7 @@ impl ProfileManager {
         if !warnings.is_empty() {
             eprintln!("cswitch: warning: {}", warnings.join("; "));
         }
-        Ok(LaunchPreparation { profile_dir })
+        Ok(LaunchPreparation { spec })
     }
 
     /// Create a profile for a *different* account, pre-seeded with the current
@@ -455,7 +1159,27 @@ impl ProfileManager {
         name: &str,
         include_history: bool,
         email_hint: Option<&str>,
+        method: LoginMethod,
     ) -> Result<LoginOutcome> {
+        self.login_profile_with_executable(
+            name,
+            include_history,
+            email_hint,
+            method,
+            "claude".as_ref(),
+        )
+    }
+
+    fn login_profile_with_executable(
+        &self,
+        name: &str,
+        include_history: bool,
+        email_hint: Option<&str>,
+        method: LoginMethod,
+        executable: &std::ffi::OsStr,
+    ) -> Result<LoginOutcome> {
+        validate_new_profile_name(name)?;
+        self.ensure_target_tool(name, Tool::Claude)?;
         let profile_dir = self.profiles_dir.join(name);
         // Never authenticate into a directory we did not just create: a
         // half-written login must not be able to clobber a working profile.
@@ -492,25 +1216,22 @@ impl ProfileManager {
             "Opening your browser — sign in as the account for profile '{}'.",
             name
         );
-        // The OAuth grant follows the *browser's* claude.ai session, not this
-        // directory. A signed-in browser authorises that account with no picker,
-        // which is precisely how a "new" profile ends up cloning the old one.
-        println!(
-            "  If claude.ai is already signed in as another account, sign out first\n  \
-             or complete this login in a private window.\n"
-        );
+        if method == LoginMethod::ClaudeAi {
+            // The OAuth grant follows the browser's claude.ai session.
+            println!(
+                "  If claude.ai is already signed in as another account, sign out first\n  \
+                 or complete this login in a private window.\n"
+            );
+        } else {
+            println!("  Anthropic Console login uses API billing.\n");
+        }
 
         // `claude auth login` is the purpose-built flow: it opens the browser,
         // waits for the OAuth round-trip, and exits. Launching the full TUI
         // instead would leave the user to remember `/exit`, and would trip
         // Claude's nested-session guard when run from inside a Claude session.
-        let mut cmd = std::process::Command::new("claude");
-        cmd.args(["auth", "login"]);
-        // `--email` only pre-fills the login page; it does not override a live
-        // browser session. Treated as a convenience, never as a guarantee.
-        if let Some(hint) = email_hint.map(str::trim).filter(|h| !h.is_empty()) {
-            cmd.args(["--email", hint]);
-        }
+        let mut cmd = std::process::Command::new(executable);
+        cmd.args(login_args(method, email_hint));
         let status = cmd
             .env("CLAUDE_CONFIG_DIR", &profile_dir)
             .status()
@@ -534,10 +1255,18 @@ impl ProfileManager {
             );
         }
 
-        // Ask Claude who it ended up as, rather than re-parsing the config we
-        // just sanitized. A successful exit code is not proof of a session.
-        let email = read_account_email(&profile_dir).or_else(|| read_email_from_dir(&profile_dir));
-        if email.is_none() {
+        // An explicit status verdict takes precedence over config metadata.
+        let status = read_login_status(&profile_dir, executable);
+        let email = match (method, status) {
+            (LoginMethod::ClaudeAi, None) => read_email_from_dir(&profile_dir).map(Some),
+            (LoginMethod::ClaudeAi, Some(json)) => login_verdict(method, &json)
+                .ok()
+                .and_then(|email| email.or_else(|| read_email_from_dir(&profile_dir)))
+                .map(Some),
+            (LoginMethod::Console, Some(json)) => login_verdict(method, &json).ok(),
+            (LoginMethod::Console, None) => None,
+        };
+        let Some(email) = email else {
             abort_login(&profile_dir, we_created_dir);
             bail!(
                 "Claude exited without an authenticated session, so profile '{}' was \
@@ -545,17 +1274,17 @@ impl ProfileManager {
                 name,
                 name
             );
-        }
+        };
 
-        // Same Claude account under two profile names is legitimate (isolated
-        // settings, separate MCP trust), so this warns rather than fails.
+        // An account may be registered under several profile names.
         let same_account_as = match email.as_deref() {
-            Some(e) => self.profiles_with_email(e)?,
+            Some(e) => self.profiles_with_email(e, Tool::Claude)?,
             None => Vec::new(),
         };
 
         let profile = Profile {
             name: name.to_string(),
+            tool: Tool::Claude,
             email: email.clone(),
             added: Utc::now(),
             last_used: Some(Utc::now()),
@@ -565,22 +1294,124 @@ impl ProfileManager {
         Ok(LoginOutcome {
             email,
             same_account_as,
+            tool: Tool::Claude,
         })
+    }
+
+    fn ensure_target_tool(&self, name: &str, tool: Tool) -> Result<()> {
+        if let Some(existing) = self.load_registry()?.profiles.get(name) {
+            if matches!(existing.tool, Tool::Unknown(_)) {
+                bail!("Profile '{name}' has an unknown tool; cannot use or log in.");
+            }
+            if existing.tool != tool {
+                bail!(
+                    "Profile '{name}' already belongs to {}.",
+                    existing.tool.label()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn codex_identity(&self, name: &str) -> Option<codex::Identity> {
+        if self.get_profile(name).ok()?.tool != Tool::Codex {
+            return None;
+        }
+        let bytes = fs::read(self.profile_dir(name).join("auth.json")).ok()?;
+        codex::identity_from_auth(&bytes)
+    }
+
+    pub fn login_codex_profile(&self, name: &str) -> Result<LoginOutcome> {
+        if !valid_profile_name(name) {
+            bail!("Invalid profile name.");
+        }
+        self.ensure_target_tool(name, Tool::Codex)?;
+        let profile_dir = self.profile_dir(name);
+        let we_created_dir = !profile_dir.exists();
+        if !we_created_dir && profile_dir.read_dir()?.next().is_some() {
+            bail!(
+                "Profile '{name}' already exists and holds an account. Delete it first or pick a different name."
+            );
+        }
+        fs::create_dir_all(&profile_dir)?;
+        let result = (|| -> Result<LoginOutcome> {
+            self.seed_codex_profile_dir(&profile_dir)?;
+            let copied: Vec<&str> = CODEX_SEED_ALLOWLIST
+                .iter()
+                .copied()
+                .filter(|entry| fs::symlink_metadata(profile_dir.join(*entry)).is_ok())
+                .collect();
+            println!("{}", codex_seed_message(self.codex_source_label, &copied));
+            println!("Opening your browser — sign in to ChatGPT for profile '{name}'.");
+            let logged_in = std::process::Command::new("codex")
+                .arg("login")
+                .env("CODEX_HOME", &profile_dir)
+                .status()
+                .context("Failed to launch codex. Is it installed and in your PATH?")?
+                .success();
+            let status = if logged_in {
+                std::process::Command::new("codex")
+                    .args(["login", "status"])
+                    .env("CODEX_HOME", &profile_dir)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .context("Could not check Codex login status")?
+                    .success()
+            } else {
+                false
+            };
+            let auth_path = profile_dir.join("auth.json");
+            let auth = if status {
+                fs::read(&auth_path).ok()
+            } else {
+                None
+            };
+            let identity =
+                codex_login_verdict(logged_in, status, auth_path.exists(), auth.as_deref())
+                    .map_err(|reason| anyhow::anyhow!("{}", reason.message(name)))?;
+            let email = identity.map(|identity| identity.email);
+            let same_account_as = match email.as_deref() {
+                Some(email) => self.profiles_with_email(email, Tool::Codex)?,
+                None => Vec::new(),
+            };
+            self.upsert_profile(Profile {
+                name: name.to_string(),
+                tool: Tool::Codex,
+                email: email.clone(),
+                added: Utc::now(),
+                last_used: Some(Utc::now()),
+            })?;
+            Ok(LoginOutcome {
+                email,
+                same_account_as,
+                tool: Tool::Codex,
+            })
+        })();
+        if result.is_err() {
+            abort_login(&profile_dir, we_created_dir);
+        }
+        result
+    }
+
+    fn seed_codex_profile_dir(&self, profile_dir: &Path) -> Result<bool> {
+        seed_codex_from(&self.codex_home, profile_dir)
     }
 
     /// Names of already-registered profiles authenticated as `email`.
     /// Case-insensitive: Claude echoes the address as the user typed it.
-    pub fn profiles_with_email(&self, email: &str) -> Result<Vec<String>> {
+    pub fn profiles_with_email(&self, email: &str, tool: Tool) -> Result<Vec<String>> {
         let target = email.trim().to_lowercase();
         let mut names: Vec<String> = self
             .load_registry()?
             .profiles
             .into_values()
             .filter(|p| {
-                p.email
-                    .as_deref()
-                    .map(|e| e.trim().to_lowercase() == target)
-                    .unwrap_or(false)
+                p.tool == tool
+                    && p.email
+                        .as_deref()
+                        .map(|e| e.trim().to_lowercase() == target)
+                        .unwrap_or(false)
             })
             .map(|p| p.name)
             .collect();
@@ -610,17 +1441,20 @@ impl ProfileManager {
             String::new(),
         ];
         for p in profiles {
+            let Some(prefix) = p.tool.alias_prefix() else {
+                continue;
+            };
             let comment = p
                 .email
                 .as_deref()
                 .map(|e| format!("  # {}", e.replace(['\r', '\n'], " ")))
                 .unwrap_or_default();
-            lines.push(format!(
+            lines.push(limit_alias_line(format!(
                 "alias {}={}{}",
-                shell_word(&format!("claude-{}", p.name)),
+                shell_word(&format!("{prefix}-{}", p.name)),
                 shell_quote(&format!("cswitch use {}", shell_word(&p.name))),
                 comment
-            ));
+            )));
         }
         Ok(lines.join("\n"))
     }
@@ -633,17 +1467,20 @@ impl ProfileManager {
             String::new(),
         ];
         for p in profiles {
+            let Some(prefix) = p.tool.alias_prefix() else {
+                continue;
+            };
             let comment = p
                 .email
                 .as_deref()
                 .map(|e| format!("  # {}", e.replace(['\r', '\n'], " ")))
                 .unwrap_or_default();
-            lines.push(format!(
+            lines.push(limit_alias_line(format!(
                 "function {} {{ cswitch use {} @args }}{}",
-                powershell_word(&format!("claude-{}", p.name)),
+                powershell_word(&format!("{prefix}-{}", p.name)),
                 powershell_word(&p.name),
                 comment
-            ));
+            )));
         }
         Ok(lines.join("\n"))
     }
@@ -680,6 +1517,7 @@ impl ProfileManager {
             fs::remove_file(&creds)?;
         }
         sanitize_claude_json(&profile_dir.join(".claude.json"))?;
+        strip_copied_helper(&profile_dir.join("settings.json"), &self.base_dir)?;
 
         Ok(true)
     }
@@ -695,9 +1533,14 @@ impl ProfileManager {
         include_history: bool,
         force: bool,
     ) -> Result<Profile> {
+        validate_new_profile_name(name)?;
+        self.ensure_target_tool(name, Tool::Claude)?;
         let src = std::path::absolute(src)?;
         if !src.exists() {
             bail!("Source directory '{}' does not exist.", src.display());
+        }
+        if force {
+            remove_key(&self.base_dir, name)?;
         }
         let dest = self.profiles_dir.join(name);
         if dest.exists() {
@@ -711,10 +1554,12 @@ impl ProfileManager {
             }
         }
         copy_dir_all_filtered(&src, &dest, &seed_skip(include_history))?;
+        strip_copied_helper(&dest.join("settings.json"), &self.base_dir)?;
         self.seed_skills_from(&src.join("skills"), &dest);
         let email = read_email_from_dir(&dest);
         let profile = Profile {
             name: name.to_string(),
+            tool: Tool::Claude,
             email,
             added: Utc::now(),
             last_used: None,
@@ -753,11 +1598,123 @@ impl ProfileManager {
     }
 }
 
-fn safe_shell_name(name: &str) -> bool {
+pub(crate) fn valid_profile_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+pub(crate) fn validate_new_profile_name(name: &str) -> Result<()> {
+    if !valid_profile_name(name) {
+        bail!("Invalid profile name. Use only ASCII letters, digits, '-' and '_'.");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_profile_component(name: &str) -> Result<()> {
+    use std::path::Component;
+
+    if name.contains(['/', '\\'])
+        || !matches!(Path::new(name).components().next(), Some(Component::Normal(part)) if part == name)
+        || cfg!(windows) && (name.contains(':') || name.ends_with(['.', ' ']))
+    {
+        bail!("Invalid profile name. Expected a single directory name.");
+    }
+    Ok(())
+}
+
+fn limit_alias_line(line: String) -> String {
+    if line.chars().count() <= 120 {
+        return line;
+    }
+    if let Some((command, comment)) = line.rsplit_once("  # ") {
+        let command_len = command.chars().count();
+        if command_len <= 120 {
+            let available = 120 - command_len;
+            if available < 5 {
+                return command.to_string();
+            }
+            return format!(
+                "{command}  # {}",
+                comment.chars().take(available - 4).collect::<String>()
+            );
+        }
+        return command.to_string();
+    }
+    line
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexLoginRefusal {
+    LoginFailed,
+    StatusFailed,
+    MissingAuth,
+}
+
+impl CodexLoginRefusal {
+    fn message(self, name: &str) -> String {
+        match self {
+            Self::LoginFailed => format!(
+                "Codex login did not complete for profile '{name}'. Nothing was registered."
+            ),
+            Self::StatusFailed => {
+                format!("Codex login status failed for profile '{name}'. Nothing was registered.")
+            }
+            Self::MissingAuth => "Codex did not leave auth.json. Nothing was registered.".into(),
+        }
+    }
+}
+
+fn codex_login_verdict(
+    login_ok: bool,
+    status_ok: bool,
+    auth_exists: bool,
+    auth: Option<&[u8]>,
+) -> std::result::Result<Option<codex::Identity>, CodexLoginRefusal> {
+    if !login_ok {
+        return Err(CodexLoginRefusal::LoginFailed);
+    }
+    if !status_ok {
+        return Err(CodexLoginRefusal::StatusFailed);
+    }
+    if !auth_exists {
+        return Err(CodexLoginRefusal::MissingAuth);
+    }
+    Ok(auth.and_then(codex::identity_from_auth))
+}
+
+const CODEX_SEED_ALLOWLIST: &[&str] = &["config.toml", "AGENTS.md", "agents", "rules", "skills"];
+
+fn codex_seed_message(source: &str, copied: &[&str]) -> String {
+    if copied.is_empty() {
+        format!("Codex seed from {source}: nothing to copy.")
+    } else {
+        format!("Codex seed from {source}: copied {}.", copied.join(", "))
+    }
+}
+
+fn seed_codex_from(source: &Path, destination: &Path) -> Result<bool> {
+    if !source.is_dir() {
+        return Ok(false);
+    }
+    for name in CODEX_SEED_ALLOWLIST {
+        let from = source.join(name);
+        let metadata = match fs::symlink_metadata(&from) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let to = destination.join(name);
+        if metadata.file_type().is_symlink() {
+            copy_symlink(&from, &to)?;
+        } else if metadata.is_dir() {
+            copy_dir_all_filtered(&from, &to, &[])?;
+        } else if metadata.is_file() {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(true)
 }
 
 fn skill_change_summary(verb: &str, changed: &[&str]) -> Option<String> {
@@ -777,19 +1734,19 @@ fn skill_change_summary(verb: &str, changed: &[&str]) -> Option<String> {
 }
 
 fn shell_word(value: &str) -> String {
-    if safe_shell_name(value) {
+    if valid_profile_name(value) {
         value.to_string()
     } else {
         shell_quote(value)
     }
 }
 
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 fn powershell_word(value: &str) -> String {
-    if safe_shell_name(value) {
+    if valid_profile_name(value) {
         value.to_string()
     } else {
         format!("'{}'", value.replace('\'', "''"))
@@ -892,6 +1849,7 @@ fn seed_skip(include_history: bool) -> Vec<&'static str> {
 /// would read as "active" the moment it was created. These are only ever
 /// written by a real session in that directory.
 const SESSION_ACTIVITY_MARKERS: &[&str] = &["sessions", "session-env", "shell-snapshots"];
+const CODEX_ACTIVITY_MARKERS: &[&str] = &["sessions", "log", "shell_snapshots"];
 
 /// How long after its last write a profile is still treated as possibly in use.
 ///
@@ -916,6 +1874,28 @@ fn newest_write(path: &Path) -> Option<SystemTime> {
             if let Ok(t) = entry.metadata().and_then(|m| m.modified()) {
                 newest = Some(newest.map_or(t, |n| n.max(t)));
             }
+        }
+    }
+    newest
+}
+
+fn newest_write_tree(path: &Path) -> Option<SystemTime> {
+    let mut newest = None;
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(metadata) = fs::symlink_metadata(&next) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if let Ok(time) = metadata.modified() {
+            newest = Some(newest.map_or(time, |previous: SystemTime| previous.max(time)));
+        }
+        if metadata.is_dir()
+            && let Ok(entries) = fs::read_dir(next)
+        {
+            pending.extend(entries.flatten().map(|entry| entry.path()));
         }
     }
     newest
@@ -947,6 +1927,8 @@ const IDENTITY_KEYS: &[&str] = &[
     "modelAccessCache",
     "additionalModelCostsCache",
     "additionalModelOptionsCache",
+    "primaryApiKey",
+    "customApiKeyResponses",
 ];
 
 /// Recursive copy that skips a set of **top-level** entry names.
@@ -1147,24 +2129,18 @@ fn extract_windows_credentials() -> Option<String> {
 /// Ask Claude which account a profile is actually authenticated as.
 ///
 /// Authoritative where the config files are not: it reflects the live
-/// credential, not whatever metadata happens to be on disk. Returns `None` if
-/// the profile is logged out or the CLI is too old to have `auth status`.
-fn read_account_email(profile_dir: &Path) -> Option<String> {
-    let output = std::process::Command::new("claude")
+/// credential, not whatever metadata happens to be on disk. A logged-out
+/// status can be valid JSON even when the CLI exits unsuccessfully.
+fn read_login_status(
+    profile_dir: &Path,
+    executable: &std::ffi::OsStr,
+) -> Option<serde_json::Value> {
+    let output = std::process::Command::new(executable)
         .args(["auth", "status", "--json"])
         .env("CLAUDE_CONFIG_DIR", profile_dir)
         .output()
         .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let val: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    if val.get("loggedIn").and_then(|v| v.as_bool()) != Some(true) {
-        return None;
-    }
-    val.get("email")
-        .and_then(|e| e.as_str())
-        .map(|s| s.to_string())
+    serde_json::from_slice(&output.stdout).ok()
 }
 
 /// Read email from `~/.claude.json` at home root (macOS stores account metadata here).
@@ -1220,6 +2196,35 @@ mod tests {
     use tempfile::TempDir;
 
     // ── Test helpers ──────────────────────────────────────────────────────────
+
+    #[cfg(unix)]
+    fn write_fake_executable(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // A concurrent fork can briefly retain the write descriptor. Once
+        // this probe execs, the unchanged script can be invoked safely.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match Command::new(path).arg("--prime").spawn() {
+                Ok(mut child) => {
+                    child.wait().expect("wait for fake Claude executable probe");
+                    return;
+                }
+                Err(error) if error.raw_os_error() == Some(26) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!(
+                    "could not prime fake Claude executable {}: {error}",
+                    path.display()
+                ),
+            }
+        }
+    }
 
     /// Construct a ProfileManager fully isolated inside a temp directory.
     fn make_manager(tmp: &TempDir) -> ProfileManager {
@@ -1366,6 +2371,7 @@ mod tests {
             "work".into(),
             Profile {
                 name: "work".into(),
+                tool: Tool::Claude,
                 email: Some("work@acme.com".into()),
                 added: Utc::now(),
                 last_used: None,
@@ -1509,6 +2515,121 @@ mod tests {
     }
 
     // ── add_profile_from_force ────────────────────────────────────────────────
+
+    #[test]
+    fn profile_names_reject_force_add_traversal_without_touching_target() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let source = make_claude_dir(&tmp.path().join("source"), "safe@example.com");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sentinel"), b"outside profile root").unwrap();
+
+        let result = mgr.add_profile_from_force("../../outside", &source);
+
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read(outside.join("sentinel")).unwrap(),
+            b"outside profile root"
+        );
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        assert!(!mgr.registry_path.exists());
+        for forbidden in ["../outside", "a/b", "a\\b", "..", ".", "", "/absolute"] {
+            assert!(mgr.add_profile_from(forbidden, &source).is_err());
+        }
+    }
+
+    #[test]
+    fn profile_names_reject_removing_a_traversal_entry() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let outside = mgr.base_dir.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sentinel"), b"keep outside").unwrap();
+        mgr.upsert_profile(Profile {
+            name: "../outside".into(),
+            tool: Tool::Claude,
+            email: None,
+            added: Utc::now(),
+            last_used: None,
+        })
+        .unwrap();
+        let registry = fs::read(&mgr.registry_path).unwrap();
+
+        assert!(mgr.remove_profile("../outside").is_err());
+
+        assert_eq!(fs::read(outside.join("sentinel")).unwrap(), b"keep outside");
+        assert_eq!(fs::read(&mgr.registry_path).unwrap(), registry);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_names_refuse_new_names_outside_the_portable_set() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let source = make_claude_dir(&tmp.path().join("source"), "safe@example.com");
+        let fake = tmp.path().join("fake-claude");
+        let marker = tmp.path().join("claude-ran");
+        let script = format!(
+            r#"#!/bin/sh
+case "$2" in
+  login) printf '%s' ran > {marker}; printf '%s' '{{"oauthAccount":{{"emailAddress":"config@example.com"}}}}' > "$CLAUDE_CONFIG_DIR/.claude.json" ;;
+  status) printf '%s' ran > {marker}; printf '%s' '{{"loggedIn":true,"authMethod":"claude.ai","email":"status@example.com"}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            marker = shell_quote(&marker.to_string_lossy()),
+        );
+        write_fake_executable(&fake, &script);
+
+        for name in ["work.2", "café", "two words", "a+b"] {
+            assert!(mgr.add_profile_from(name, &source).is_err(), "add: {name}");
+            assert!(
+                mgr.add_profile_from_force(name, &source).is_err(),
+                "force add: {name}"
+            );
+            assert!(
+                mgr.login_profile_with_executable(
+                    name,
+                    false,
+                    None,
+                    LoginMethod::ClaudeAi,
+                    fake.as_os_str(),
+                )
+                .is_err(),
+                "login: {name}"
+            );
+            assert!(!mgr.profile_dir(name).exists(), "{name}");
+            assert!(mgr.get_profile(name).is_err(), "{name}");
+        }
+        assert!(!marker.exists());
+        assert_eq!(
+            mgr.add_profile_from("work-2", &source).unwrap().name,
+            "work-2"
+        );
+    }
+
+    #[test]
+    fn profile_names_allow_existing_plain_legacy_components() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let dir = mgr.profile_dir("work.2");
+        fs::create_dir(&dir).unwrap();
+        mgr.upsert_profile(Profile {
+            name: "work.2".into(),
+            tool: Tool::Claude,
+            email: None,
+            added: Utc::now(),
+            last_used: None,
+        })
+        .unwrap();
+
+        assert_eq!(mgr.get_profile("work.2").unwrap().name, "work.2");
+        assert!(mgr.prepare_launch("work.2").is_ok());
+        mgr.remove_profile("work.2").unwrap();
+        assert!(!dir.exists());
+        assert!(mgr.get_profile("work.2").is_err());
+    }
 
     #[test]
     fn force_add_overwrites_existing_profile() {
@@ -1661,6 +2782,92 @@ mod tests {
         assert_eq!(profiles[0].name, "keep");
     }
 
+    #[test]
+    fn remove_profile_handles_malformed_manifest_and_non_directory_keys() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let source = make_claude_dir(&tmp.path().join("seed"), "saved@example.com");
+        mgr.add_profile_from("malformed", &source).unwrap();
+        mgr.add_profile_from("blocked", &source).unwrap();
+        let keys = mgr.base_dir.join("keys");
+        fs::create_dir(&keys).unwrap();
+        let manifest = keys.join("malformed.gateway");
+        fs::write(&manifest, "not JSON").unwrap();
+        fs::write(keys.join("malformed.key"), "synthetic").unwrap();
+        fs::write(keys.join("neighbor.gateway"), "neighbor").unwrap();
+
+        mgr.remove_profile("malformed").unwrap();
+
+        assert!(!manifest.exists());
+        assert!(!keys.join("malformed.key").exists());
+        assert_eq!(
+            fs::read(keys.join("neighbor.gateway")).unwrap(),
+            b"neighbor"
+        );
+        assert!(!mgr.profile_dir("malformed").exists());
+        assert!(mgr.get_profile("malformed").is_err());
+
+        fs::rename(&keys, mgr.base_dir.join("saved-keys")).unwrap();
+        fs::write(&keys, "occupied").unwrap();
+        mgr.remove_profile("blocked").unwrap();
+
+        assert_eq!(fs::read(&keys).unwrap(), b"occupied");
+        assert!(!mgr.profile_dir("blocked").exists());
+        assert!(mgr.get_profile("blocked").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_profile_handles_a_keys_symlink_without_touching_its_target() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let source = make_claude_dir(&tmp.path().join("seed"), "saved@example.com");
+        mgr.add_profile_from("work", &source).unwrap();
+        let external = tmp.path().join("external");
+        fs::create_dir(&external).unwrap();
+        fs::write(external.join("work.gateway"), "keep manifest").unwrap();
+        fs::write(external.join("work.key"), "keep key").unwrap();
+        let keys = mgr.base_dir.join("keys");
+        std::os::unix::fs::symlink(&external, &keys).unwrap();
+
+        mgr.remove_profile("work").unwrap();
+
+        assert_eq!(fs::read_link(&keys).unwrap(), external);
+        assert_eq!(
+            fs::read(external.join("work.gateway")).unwrap(),
+            b"keep manifest"
+        );
+        assert_eq!(fs::read(external.join("work.key")).unwrap(), b"keep key");
+        assert!(!mgr.profile_dir("work").exists());
+        assert!(mgr.get_profile("work").is_err());
+    }
+
+    #[test]
+    fn failed_key_deletion_preserves_profile_and_registry() {
+        // Known-bad: remove_profile deletes the profile directory before a key removal error.
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let source = tmp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+        mgr.add_profile_from("saved", &source).unwrap();
+        let profile_dir = mgr.profile_dir("saved");
+        let registry_before = fs::read(&mgr.registry_path).unwrap();
+        let settings_before = fs::read(profile_dir.join("settings.json")).unwrap();
+
+        let key_as_directory = crate::key::key_path(&mgr.base_dir, "saved");
+        fs::create_dir_all(&key_as_directory).unwrap();
+        fs::write(key_as_directory.join("child"), "synthetic").unwrap();
+
+        assert!(mgr.remove_profile("saved").is_err());
+        assert_eq!(fs::read(&mgr.registry_path).unwrap(), registry_before);
+        assert_eq!(
+            fs::read(profile_dir.join("settings.json")).unwrap(),
+            settings_before
+        );
+        assert!(key_as_directory.join("child").exists());
+    }
+
     // ── get_profile ───────────────────────────────────────────────────────────
 
     #[test]
@@ -1749,10 +2956,14 @@ mod tests {
         }
 
         assert_eq!(
-            mgr.profiles_with_email("same@x.com").unwrap(),
+            mgr.profiles_with_email("same@x.com", Tool::Claude).unwrap(),
             vec!["solo", "work"]
         );
-        assert_eq!(mgr.profiles_with_email("other@x.com").unwrap(), vec!["alt"]);
+        assert_eq!(
+            mgr.profiles_with_email("other@x.com", Tool::Claude)
+                .unwrap(),
+            vec!["alt"]
+        );
     }
 
     #[test]
@@ -1763,7 +2974,8 @@ mod tests {
         mgr.add_profile_from("work", &src).unwrap();
 
         assert_eq!(
-            mgr.profiles_with_email("  me@example.com ").unwrap(),
+            mgr.profiles_with_email("  me@example.com ", Tool::Claude)
+                .unwrap(),
             vec!["work"]
         );
     }
@@ -1775,7 +2987,11 @@ mod tests {
         let src = make_claude_dir(&tmp.path().join("work"), "me@x.com");
         mgr.add_profile_from("work", &src).unwrap();
 
-        assert!(mgr.profiles_with_email("nobody@x.com").unwrap().is_empty());
+        assert!(
+            mgr.profiles_with_email("nobody@x.com", Tool::Claude)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1787,7 +3003,11 @@ mod tests {
         let src = make_claude_dir_creds_only(&tmp.path().join("a"), "unreadable");
         mgr.add_profile_from("a", &src).unwrap();
 
-        assert!(mgr.profiles_with_email("").unwrap().is_empty());
+        assert!(
+            mgr.profiles_with_email("", Tool::Claude)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     // ── abort_login ───────────────────────────────────────────────────────
@@ -1832,12 +3052,102 @@ mod tests {
         let registry_before = fs::read_to_string(&mgr.registry_path).unwrap();
 
         // Refusing a taken name is the failure path a user hits most often.
-        assert!(mgr.login_profile("keep", false, None).is_err());
+        assert!(
+            mgr.login_profile("keep", false, None, LoginMethod::ClaudeAi)
+                .is_err()
+        );
 
         assert_eq!(fs::read(&creds).unwrap(), before);
         assert_eq!(
             fs::read_to_string(&mgr.registry_path).unwrap(),
             registry_before
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_login_uses_config_email_only_with_missing_identity_evidence() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        for (name, status, status_exit, accepted) in [
+            (
+                "missing-email",
+                r#"{"loggedIn":true,"authMethod":"claude.ai"}"#,
+                0,
+                true,
+            ),
+            ("unreadable", "not JSON", 1, true),
+            ("logged-out", r#"{"loggedIn":false}"#, 1, false),
+            (
+                "wrong-method",
+                r#"{"loggedIn":true,"apiKeySource":"/login managed key"}"#,
+                0,
+                false,
+            ),
+        ] {
+            let script = format!(
+                "#!/bin/sh\ncase \"$2\" in\n  login) printf '%s' '{config}' > \"$CLAUDE_CONFIG_DIR/.claude.json\" ;;\n  status) printf '%s' '{status}'; exit {status_exit} ;;\n  *) exit 1 ;;\nesac\n",
+                config = r#"{"oauthAccount":{"emailAddress":"config@example.com"}}"#,
+            );
+            let fake = tmp.path().join(format!("fake-{name}"));
+            write_fake_executable(&fake, &script);
+
+            let outcome = mgr.login_profile_with_executable(
+                name,
+                false,
+                None,
+                LoginMethod::ClaudeAi,
+                fake.as_os_str(),
+            );
+
+            if accepted {
+                assert_eq!(
+                    outcome.unwrap().email.as_deref(),
+                    Some("config@example.com")
+                );
+                assert_eq!(
+                    mgr.get_profile(name).unwrap().email.as_deref(),
+                    Some("config@example.com")
+                );
+            } else {
+                assert!(outcome.is_err());
+                assert!(mgr.get_profile(name).is_err());
+                assert!(!mgr.profile_dir(name).exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_login_prefers_status_email_over_config_email() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let fake = tmp.path().join("fake-claude");
+        write_fake_executable(
+            &fake,
+            r#"#!/bin/sh
+case "$2" in
+  login) printf '%s' '{"oauthAccount":{"emailAddress":"config@example.com"}}' > "$CLAUDE_CONFIG_DIR/.claude.json" ;;
+  status) printf '%s' '{"loggedIn":true,"authMethod":"claude.ai","email":"status@example.com"}' ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
+
+        let outcome = mgr
+            .login_profile_with_executable(
+                "work",
+                false,
+                None,
+                LoginMethod::ClaudeAi,
+                fake.as_os_str(),
+            )
+            .unwrap();
+
+        assert_eq!(outcome.email.as_deref(), Some("status@example.com"));
+        assert_eq!(
+            mgr.get_profile("work").unwrap().email.as_deref(),
+            Some("status@example.com")
         );
     }
 
@@ -1849,7 +3159,9 @@ mod tests {
         mgr.add_profile_from("taken", &src).unwrap();
 
         // login_profile should refuse because the dir is non-empty
-        let err = mgr.login_profile("taken", false, None).unwrap_err();
+        let err = mgr
+            .login_profile("taken", false, None, LoginMethod::ClaudeAi)
+            .unwrap_err();
         assert!(err.to_string().contains("already exists"), "{err}");
     }
 
@@ -2391,7 +3703,7 @@ mod tests {
         fs::write(mgr.claude_home.join("skills"), "not a directory").unwrap();
 
         let prepared = mgr.prepare_launch("work").unwrap();
-        assert_eq!(prepared.profile_dir, mgr.profile_dir("work"));
+        assert_eq!(prepared.spec.env_value, mgr.profile_dir("work"));
         assert!(mgr.get_profile("work").unwrap().last_used.is_some());
     }
 
@@ -2450,5 +3762,177 @@ mod tests {
         assert_eq!(describe_age(90), "seconds ago");
         assert_eq!(describe_age(240), "4 min ago");
         assert_eq!(describe_age(7_200), "2 h ago");
+    }
+
+    #[test]
+    fn login_args_include_console_only_when_requested() {
+        // Known-bad: the Console flag is dropped while keeping the email hint.
+        assert_eq!(
+            login_args(LoginMethod::Console, Some(" user@example.com ")),
+            ["auth", "login", "--console", "--email", "user@example.com"]
+        );
+        assert_eq!(
+            login_args(LoginMethod::ClaudeAi, Some("user@example.com")),
+            ["auth", "login", "--email", "user@example.com"]
+        );
+    }
+
+    #[test]
+    fn console_login_verdict_allows_null_email_but_requires_managed_source() {
+        // Known-bad: requiring an email for Console rejects a valid managed-key login.
+        let console = serde_json::json!({"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","apiKeySource":"/login managed key","email":null});
+        assert_eq!(login_verdict(LoginMethod::Console, &console).unwrap(), None);
+        assert!(login_verdict(LoginMethod::ClaudeAi, &console).is_err());
+        let subscription = serde_json::json!({"loggedIn":true,"authMethod":"claude.ai","email":"user@example.com"});
+        assert_eq!(
+            login_verdict(LoginMethod::ClaudeAi, &subscription).unwrap(),
+            Some("user@example.com".to_string())
+        );
+        assert!(login_verdict(LoginMethod::Console, &subscription).is_err());
+        let logged_out = serde_json::json!({"loggedIn":false,"apiKeySource":"/login managed key"});
+        assert!(login_verdict(LoginMethod::Console, &logged_out).is_err());
+        let wrong_source = serde_json::json!({"loggedIn":true,"apiKeySource":"apiKeyHelper"});
+        assert!(login_verdict(LoginMethod::Console, &wrong_source).is_err());
+    }
+
+    #[test]
+    fn login_seed_strips_new_identity_keys() {
+        // Known-bad: omitting either primaryApiKey or customApiKeyResponses leaks the source login.
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        fs::create_dir_all(&mgr.claude_home).unwrap();
+        fs::write(mgr.claude_home.parent().unwrap().join(".claude.json"), serde_json::json!({
+            "primaryApiKey":"synthetic", "customApiKeyResponses":{"approved":["synthetic"]}, "projects":{"/synthetic": {"trusted":true}}
+        }).to_string()).unwrap();
+        let dest = mgr.profile_dir("new");
+        fs::create_dir_all(&dest).unwrap();
+        mgr.seed_profile_dir(&dest, false).unwrap();
+        let result: serde_json::Value =
+            serde_json::from_slice(&fs::read(dest.join(".claude.json")).unwrap()).unwrap();
+        assert!(result.get("primaryApiKey").is_none());
+        assert!(result.get("customApiKeyResponses").is_none());
+        assert_eq!(result["projects"]["/synthetic"]["trusted"], true);
+    }
+
+    #[test]
+    fn seeded_and_copied_settings_drop_source_managed_helper() {
+        // Known-bad: a copied helper or base URL sends the new login to the source gateway.
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        fs::create_dir_all(&mgr.claude_home).unwrap();
+        fs::create_dir_all(mgr.base_dir.join("keys")).unwrap();
+        fs::write(
+            mgr.base_dir.join("keys/source.gateway"),
+            r#"["ANTHROPIC_BASE_URL","ANTHROPIC_MODEL"]"#,
+        )
+        .unwrap();
+        let settings = serde_json::json!({"theme":"dark", "apiKeyHelper":"'/opt/tools/cswitch' key print source", "env":{"ANTHROPIC_BASE_URL":"https://gateway.example.com","ANTHROPIC_MODEL":"vendor/claude-model","OTHER":"keep"}});
+        fs::write(mgr.claude_home.join("settings.json"), settings.to_string()).unwrap();
+        let dest = mgr.profile_dir("seeded");
+        fs::create_dir_all(&dest).unwrap();
+        mgr.seed_profile_dir(&dest, false).unwrap();
+        let seeded: serde_json::Value =
+            serde_json::from_slice(&fs::read(dest.join("settings.json")).unwrap()).unwrap();
+        assert!(seeded.get("apiKeyHelper").is_none());
+        assert_eq!(seeded["theme"], "dark");
+        assert_eq!(seeded["env"], serde_json::json!({"OTHER":"keep"}));
+        mgr.add_profile_from("copied", &mgr.claude_home).unwrap();
+        let copied: serde_json::Value = serde_json::from_slice(
+            &fs::read(mgr.profile_dir("copied").join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(copied.get("apiKeyHelper").is_none());
+        assert_eq!(copied["theme"], "dark");
+        assert_eq!(copied["env"], serde_json::json!({"OTHER":"keep"}));
+    }
+
+    #[test]
+    fn t1_seed_and_copy_drop_base_url_without_source_manifest() {
+        // Known-bad: relying on the source manifest leaves an older helper's base URL in a new profile.
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        fs::create_dir_all(&mgr.claude_home).unwrap();
+        let settings = serde_json::json!({
+            "apiKeyHelper": "'/opt/tools/cswitch' key print source",
+            "env": {"ANTHROPIC_BASE_URL": "https://gateway.example.com", "OTHER": "keep"},
+            "theme": "dark"
+        });
+        fs::write(mgr.claude_home.join("settings.json"), settings.to_string()).unwrap();
+        assert!(!crate::key::manifest_path(&mgr.base_dir, "source").exists());
+
+        let seeded_dir = mgr.profile_dir("seeded");
+        fs::create_dir_all(&seeded_dir).unwrap();
+        mgr.seed_profile_dir(&seeded_dir, false).unwrap();
+        let seeded: serde_json::Value =
+            serde_json::from_slice(&fs::read(seeded_dir.join("settings.json")).unwrap()).unwrap();
+        assert!(seeded.get("apiKeyHelper").is_none());
+        assert_eq!(seeded["env"], serde_json::json!({"OTHER":"keep"}));
+        assert_eq!(seeded["theme"], "dark");
+
+        mgr.add_profile_from("copied", &mgr.claude_home).unwrap();
+        let copied: serde_json::Value = serde_json::from_slice(
+            &fs::read(mgr.profile_dir("copied").join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(copied.get("apiKeyHelper").is_none());
+        assert_eq!(copied["env"], serde_json::json!({"OTHER":"keep"}));
+        assert_eq!(copied["theme"], "dark");
+    }
+
+    #[test]
+    fn remove_and_refresh_delete_saved_key() {
+        // Known-bad: deleting or refreshing a profile leaves a key or gateway manifest orphaned.
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let source = tmp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        mgr.add_profile_from("remove", &source).unwrap();
+        mgr.add_profile_from("refresh", &source).unwrap();
+        fs::create_dir_all(mgr.base_dir.join("keys")).unwrap();
+        fs::write(crate::key::key_path(&mgr.base_dir, "remove"), "synthetic\n").unwrap();
+        fs::write(
+            crate::key::key_path(&mgr.base_dir, "refresh"),
+            "synthetic\n",
+        )
+        .unwrap();
+        fs::write(
+            crate::key::manifest_path(&mgr.base_dir, "remove"),
+            r#"["ANTHROPIC_BASE_URL"]"#,
+        )
+        .unwrap();
+        fs::write(
+            crate::key::manifest_path(&mgr.base_dir, "refresh"),
+            r#"["ANTHROPIC_BASE_URL"]"#,
+        )
+        .unwrap();
+        mgr.remove_profile("remove").unwrap();
+        assert!(!crate::key::has_key(&mgr, "remove"));
+        assert!(!crate::key::manifest_path(&mgr.base_dir, "remove").exists());
+        mgr.add_profile_from_force("refresh", &source).unwrap();
+        assert!(!crate::key::has_key(&mgr, "refresh"));
+        assert!(!crate::key::manifest_path(&mgr.base_dir, "refresh").exists());
+    }
+
+    #[test]
+    fn g11_bad_manifest_refuses_remove_or_refresh_before_profile_changes() {
+        // Known-bad: profile removal or refresh changes the registry before a manifest deletion fails.
+        let tmp = TempDir::new().unwrap();
+        let mgr = make_manager(&tmp);
+        let source = tmp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+        mgr.add_profile_from("remove", &source).unwrap();
+        mgr.add_profile_from("refresh", &source).unwrap();
+        fs::create_dir_all(mgr.base_dir.join("keys/remove.gateway")).unwrap();
+        fs::create_dir_all(mgr.base_dir.join("keys/refresh.gateway")).unwrap();
+        let registry = fs::read(mgr.base_dir.join("registry.json")).unwrap();
+        assert!(mgr.remove_profile("remove").is_err());
+        assert!(mgr.add_profile_from_force("refresh", &source).is_err());
+        assert_eq!(
+            fs::read(mgr.base_dir.join("registry.json")).unwrap(),
+            registry
+        );
+        assert!(mgr.profile_dir("remove").join("settings.json").exists());
+        assert!(mgr.profile_dir("refresh").join("settings.json").exists());
     }
 }

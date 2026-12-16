@@ -1,8 +1,8 @@
 # claude-switch
 
-Multi-account profile manager for [Claude Code](https://docs.anthropic.com/en/docs/claude-code).
+Multi-account profile manager for [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and Codex.
 
-Switch between multiple Claude accounts without logging out. Each profile is fully isolated — run different accounts in different terminals simultaneously.
+Switch between accounts without logging out. Each profile has its own tool home, so accounts can run in different terminals simultaneously.
 
 ## Why
 
@@ -57,6 +57,9 @@ cswitch add work
 # Add another account (opens Claude for you to log in)
 cswitch login personal
 
+# Add a Codex (ChatGPT) account in its own home
+cswitch login coding --tool codex
+
 # Switch between them
 cswitch use work
 cswitch use personal
@@ -73,9 +76,16 @@ cswitch
 | `cswitch add <name>` | Add a new profile (detects active session, asks to copy or login) |
 | `cswitch login <name>` | Create a profile by logging into a different account |
 | `cswitch login <name> --email <addr>` | Same, pre-filling the address on Claude's login page |
-| `cswitch use <name> [claude flags...]` | Sync skills, then launch Claude Code with a specific profile; flags pass through unchanged |
+| `cswitch login <name> --console` | Create a profile through Anthropic Console (API billing) |
+| `cswitch login <name> --tool codex` | Log in to Codex with a new ChatGPT session |
+| `cswitch add <name> --tool codex` | Same Codex login, without a Copy option |
+| `cswitch key set <name> [--replace-helper] [--replace-env-credentials]` | Read a hidden key, then optionally configure an Anthropic-compatible gateway |
+| `cswitch key clear <name>` | Remove the saved key and its managed gateway settings |
+| `cswitch gateway list` | Show saved gateway URLs and setting names, without values |
+| `cswitch gateway forget <url>` | Forget defaults for a gateway without editing any profile |
+| `cswitch use <name> [tool flags...]` | Launch the profile's tool; Claude profiles sync skills first, and flags pass through unchanged |
 | `cswitch sync <name> [--dry-run] [--adopt <skill>]...` | Sync shared skills into one profile |
-| `cswitch sync --all [--dry-run] [--adopt <skill>]...` | Sync shared skills into every profile |
+| `cswitch sync --all [--dry-run] [--adopt <skill>]...` | Sync shared skills into every Claude profile |
 | `cswitch list` | List all saved profiles |
 | `cswitch info <name>` | Show details for a profile |
 | `cswitch remove <name> [--purge-usage]` | Delete a profile; keep its usage ledger unless explicitly purged |
@@ -84,6 +94,32 @@ cswitch
 | `cswitch usage verify` | Check matching transcript tokens against Claude Code's cost-state snapshot |
 | `cswitch aliases` | Print shell aliases for all profiles |
 | `cswitch --help` | Full CLI help |
+
+## API key
+
+Create a profile with `cswitch login <name> --console`, or choose `[p]` after `cswitch add <name>` or in the TUI Add menu. Console login uses API billing. Later, `cswitch key set <name>` reads your own Anthropic key without echoing it. The key is never a command argument. A pipe can provide one line on stdin; piped key rotation leaves the gateway unchanged.
+
+On a terminal, `key set` then asks for a gateway base URL or the provider's settings JSON. Paste the URL to reuse saved defaults for it, paste JSON to apply its non-credential settings and choose whether to save them, press Enter to keep the current gateway, or type `none` for the Anthropic API. The gateway input is hidden because provider JSON can contain a real token. For example, this synthetic snippet sets a base URL and model:
+
+```json
+{"env":{"ANTHROPIC_BASE_URL":"https://gateway.example.com/anthropic","ANTHROPIC_MODEL":"vendor/claude-model[1m]","ANTHROPIC_AUTH_TOKEN":"TESTKEY"}}
+```
+
+`ANTHROPIC_AUTH_TOKEN` and other credential fields in pasted JSON are ignored and reported by name. The key comes only from the first prompt. The key is stored outside the profile at `~/.claude-switch/keys/<name>.key` (`0700` directory, `0600` file on Unix); it never enters `settings.json`. The profile's `settings.json` holds the `apiKeyHelper` command, base URL and safe gateway settings. Saved defaults live in the private `~/.claude-switch/gateways.json`; `cswitch gateway list` shows only URLs and setting names, and `cswitch gateway forget <url>` removes an entry without changing profiles.
+
+The helper overrides a Console login or subscription while present. `cswitch key clear <name>` removes the helper and the base URL together, so the profile's saved login never goes to the gateway. If an unrelated helper already exists, `key set` refuses to replace it unless you pass `--replace-helper`. If the profile already has credentials in `settings.json` under `env`, remove them first or pass `--replace-env-credentials` to remove them as part of the same key setup. Settings backups omit recognized credential entries.
+
+The helper command uses POSIX shell quoting because Claude Code invokes it through a shell. On Windows, cswitch keeps the original path spelling (for example, `C:\Tools\cswitch.exe` with POSIX quoting). Windows helper execution is unverified.
+
+`key print` is a hidden command used only by Claude Code's helper. It refuses to print to a terminal and refuses an exposed key file on Unix. `cswitch info` and the TUI show the active authentication source; API-billed rows in `cswitch list` show `api` instead of plan limits.
+
+## Codex profiles
+
+Run `cswitch login <name> --tool codex` or `cswitch add <name> --tool codex`, or choose `[o]` in the TUI Add menu. Each Codex profile directory is its `CODEX_HOME`. `cswitch use <name>` launches Codex with that directory and forwards any arguments. Profile names share one namespace across Claude and Codex.
+
+Before login, cswitch copies only `config.toml`, `AGENTS.md`, `agents/`, `rules/` and `skills/` from `CODEX_HOME` (if set and non-empty) or `~/.codex`. It preserves links, but never copies `auth.json`, sessions, logs, sqlite state, secrets or daemon packages. The new login is verified by exit status; the status command's output is discarded because API-key mode can print part of a key. Account email and optional plan type are read offline from the new profile's `auth.json`.
+
+Codex profiles cannot be copied or refreshed from a Claude session. Claude API keys, gateways, skills sync, plan limits and `cswitch usage` apply only to Claude profiles. `cswitch list` shows a `TOOL` column, while `info` and TUI details show the tool and any Codex plan type.
 
 ## Plan limits
 
@@ -147,18 +183,20 @@ Run `cswitch` with no arguments to open the TUI.
 | Key | Action |
 |---|---|
 | `↑/↓` or `j/k` | Navigate profiles |
-| `Enter` | Launch Claude with selected profile |
+| `Enter` | Launch the selected profile's tool |
 | `/` | Search profiles by name or email |
-| `a` | Add account — enter a name, then choose copy or login |
+| `a` | Add account — enter a name, then choose Claude Copy/login or `[o]` Codex login |
 | `l` | Login — shortcut straight to a different account |
-| `r` | Refresh — overwrite the selected profile with the current session (confirmed) |
+| `p` | Enter a masked API key for a Claude profile |
+| `P` | Clear a Claude profile's API key after confirmation |
+| `r` | Refresh a Claude profile from the current session (confirmed) |
 | `d` | Delete selected profile (confirmed) |
 | `?` | Help overlay |
 | `q` / `Esc` | Quit |
 
 ## Copy vs Login
 
-A profile is a **config environment**, not an identity. Its name is a local label you choose; the Claude account inside it comes from authentication and nothing else. So `a` always asks which of two things you want:
+A profile is a **config environment**, not an identity. Its name is a local label you choose; the Claude account inside it comes from authentication and nothing else. The `a` menu offers copy, subscription login, and Console login.
 
 **Copy current session** — same Claude account, separate setup.
 
@@ -233,7 +271,7 @@ When you run `cswitch` for the first time, it detects your active Claude session
 1. **Copy active session** — saves your current credentials as a profile, no re-login needed
 2. **Login to a new account** — opens Claude so you can authenticate with a different account
 
-After that, `a` in the TUI offers the same two choices for every additional profile.
+After that, `a` in the TUI also offers Anthropic Console login for every additional profile.
 
 ## Shell aliases
 
@@ -244,11 +282,13 @@ cswitch aliases >> ~/.zshrc   # or ~/.bashrc
 source ~/.zshrc
 ```
 
-This gives you commands like:
+For each Claude or Codex profile, `cswitch aliases` emits one alias named after its tool:
+`claude-<name>` or `codex-<name>`. This gives you commands like:
 
 ```bash
 claude-work --resume       # syncs skills, then launches Claude with the "work" profile
 claude-personal --model opus
+codex-research              # launches Codex with the "research" profile
 ```
 
 On Windows, `cswitch aliases` outputs PowerShell functions instead. Add them to your `$PROFILE`.
